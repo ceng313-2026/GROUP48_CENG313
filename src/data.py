@@ -3,13 +3,15 @@ Data loading, parsing, and feature extraction utilities
 """
 
 from collections import Counter
+import json
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 from scipy import sparse
 from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.model_selection import KFold, train_test_split
 
 
 # Standard 20 canonical amino acids
@@ -28,12 +30,34 @@ NON_CANONICAL_IUPAC = {
 }
 
 
-def resolve_data_paths(data_dir: str | Path) -> Dict[str, Path]:
+def get_default_data_dir(base_dir: Optional[str | Path] = None) -> Path:
+    """
+    Detect the CAFA 6 data directory automatically.
+    Prefers `data/` if present with dataset files, otherwise falls back to
+    `data/cafa-6-protein-function-prediction/`.
+    """
+    root = Path(base_dir) if base_dir is not None else Path.cwd()
+    candidates = [
+        root / "data",
+        root / "data" / "cafa-6-protein-function-prediction",
+    ]
+    markers = ("Train/train_sequences.fasta", "train_sequences.fasta")
+    for cand in candidates:
+        if any((cand / m).exists() for m in markers):
+            return cand
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return candidates[0]
+
+
+def resolve_data_paths(data_dir: Optional[str | Path] = None) -> Dict[str, Path]:
     """
     Resolve file paths whether files are inside
     Train/ and Test/ subdirectories or directly inside `data_dir`.
+    If `data_dir` is None, automatically resolves via `get_default_data_dir()`.
     """
-    base = Path(data_dir)
+    base = Path(data_dir) if data_dir is not None else get_default_data_dir()
 
     def _find(candidates: List[str]) -> Path:
         for rel in candidates:
@@ -519,3 +543,124 @@ def build_multilabel_targets(
         .to_dict()
     )
     return Y, selected_terms, aspect_map
+
+
+def create_or_load_holdout_split(
+    train_seq_df: pd.DataFrame,
+    out_path: str | Path = "outputs/splits/holdout_split_seed42.json",
+    test_size: float = 0.20,
+    random_state: int = 42,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """
+    Create or load the shared deterministic 80/20 holdout split aligned with Assignment 1
+    (`train_test_split(np.arange(len(train_seq_df)), test_size=0.20, random_state=42)`).
+
+    Also records `val_has_exact_train_seq`: a boolean mask over the validation proteins
+    marking proteins whose exact amino acid sequence also appears in the training split.
+    """
+    out_file = Path(out_path)
+    if out_file.exists() and not overwrite:
+        with open(out_file, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if (
+            payload.get("n_total") == len(train_seq_df)
+            and payload.get("test_size") == test_size
+            and payload.get("random_state") == random_state
+        ):
+            return payload
+
+    n_total = len(train_seq_df)
+    all_idx = np.arange(n_total)
+    train_idx, val_idx = train_test_split(
+        all_idx,
+        test_size=test_size,
+        random_state=random_state,
+    )
+
+    train_sub = train_seq_df.iloc[train_idx]
+    val_sub = train_seq_df.iloc[val_idx]
+
+    train_ids = train_sub["EntryID"].astype(str).tolist()
+    val_ids = val_sub["EntryID"].astype(str).tolist()
+
+    train_seq_set = set(train_sub["sequence"].astype(str))
+    val_has_exact_train_seq = [
+        seq in train_seq_set for seq in val_sub["sequence"].astype(str)
+    ]
+    n_overlap = int(sum(val_has_exact_train_seq))
+
+    payload: Dict[str, Any] = {
+        "n_total": int(n_total),
+        "test_size": float(test_size),
+        "random_state": int(random_state),
+        "n_train": int(len(train_idx)),
+        "n_val": int(len(val_idx)),
+        "n_val_exact_overlap": n_overlap,
+        "n_val_clean": int(len(val_idx) - n_overlap),
+        "train_idx": [int(i) for i in train_idx],
+        "val_idx": [int(i) for i in val_idx],
+        "train_ids": train_ids,
+        "val_ids": val_ids,
+        "val_has_exact_train_seq": val_has_exact_train_seq,
+    }
+
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_file, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    return payload
+
+
+def create_or_load_kfold_splits(
+    train_ids: Iterable[str],
+    n_splits: int = 5,
+    random_state: int = 42,
+    out_path: str | Path = "outputs/splits/train_5fold_seed42.json",
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """
+    Create or load deterministic K-fold cross-validation splits on the 80% training split
+    so all Phase 2/3/4 OOF models share identical fold assignments.
+    """
+    train_id_list = [str(pid) for pid in train_ids]
+    out_file = Path(out_path)
+    if out_file.exists() and not overwrite:
+        with open(out_file, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if (
+            payload.get("n_train") == len(train_id_list)
+            and payload.get("n_splits") == n_splits
+            and payload.get("random_state") == random_state
+            and payload.get("train_ids") == train_id_list
+        ):
+            return payload
+
+    kf = KFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    indices = np.arange(len(train_id_list))
+    fold_assignments = np.full(len(train_id_list), -1, dtype=np.int32)
+    folds = []
+
+    for fold_num, (tr_idx, va_idx) in enumerate(kf.split(indices)):
+        fold_assignments[va_idx] = fold_num
+        folds.append(
+            {
+                "fold": int(fold_num),
+                "train_idx": [int(i) for i in tr_idx],
+                "val_idx": [int(i) for i in va_idx],
+            }
+        )
+
+    payload: Dict[str, Any] = {
+        "n_train": int(len(train_id_list)),
+        "n_splits": int(n_splits),
+        "random_state": int(random_state),
+        "train_ids": train_id_list,
+        "fold_assignments": [int(x) for x in fold_assignments],
+        "folds": folds,
+    }
+
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_file, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    return payload
+
