@@ -664,3 +664,68 @@ def create_or_load_kfold_splits(
         json.dump(payload, f)
     return payload
 
+
+def build_aspect_balanced_targets(
+    protein_ids: Iterable[str],
+    terms_df: pd.DataFrame,
+    aspect_counts: Optional[Dict[str, int]] = None,
+    fit_protein_ids: Optional[Iterable[str]] = None,
+) -> Tuple[np.ndarray, List[str], Dict[str, str]]:
+    """
+    Build a binary multi-label target matrix Y with aspect-balanced GO term selection
+    (default: P=700, C=400, F=400 -> 1,500 terms).
+
+    When `fit_protein_ids` is supplied (e.g., training split EntryIDs), term frequency
+    ranking is computed strictly on those proteins to prevent validation label leakage.
+
+    Returns:
+        Y: np.ndarray of shape (n_proteins, n_selected_terms) with float32 {0, 1}
+        selected_terms: list of selected GO term IDs
+        term_to_aspect: dict mapping each selected GO term to its aspect ('P', 'C', 'F')
+    """
+    if aspect_counts is None:
+        aspect_counts = {"P": 700, "C": 400, "F": 400}
+
+    protein_list = [str(pid) for pid in protein_ids]
+    prot_to_row = {pid: idx for idx, pid in enumerate(protein_list)}
+
+    if fit_protein_ids is not None:
+        fit_set = {str(pid) for pid in fit_protein_ids}
+        freq_df = terms_df[terms_df["EntryID"].isin(fit_set)]
+    else:
+        freq_df = terms_df
+
+    selected_terms: List[str] = []
+    term_to_aspect: Dict[str, str] = {}
+    seen_terms = set()
+
+    for aspect, k in aspect_counts.items():
+        if k <= 0:
+            continue
+        sub = freq_df[freq_df["aspect"] == aspect]
+        vc = sub["term"].value_counts()
+        # Deterministic ordering: frequency descending, then GO term ID ascending
+        ordered = sorted(vc.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))
+        picked = 0
+        for term, _ in ordered:
+            term_str = str(term)
+            if term_str in seen_terms:
+                continue
+            seen_terms.add(term_str)
+            selected_terms.append(term_str)
+            term_to_aspect[term_str] = str(aspect)
+            picked += 1
+            if picked >= k:
+                break
+
+    term_to_col = {term: idx for idx, term in enumerate(selected_terms)}
+    subset = terms_df[
+        terms_df["term"].isin(term_to_col) & terms_df["EntryID"].isin(prot_to_row)
+    ]
+
+    Y = np.zeros((len(protein_list), len(selected_terms)), dtype=np.float32)
+    rows = subset["EntryID"].map(prot_to_row).to_numpy()
+    cols = subset["term"].map(term_to_col).to_numpy()
+    Y[rows, cols] = 1.0
+
+    return Y, selected_terms, term_to_aspect

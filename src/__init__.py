@@ -2,6 +2,7 @@
 from .data import (
     AMINO_ACIDS,
     ProteinFeatureExtractor,
+    build_aspect_balanced_targets,
     build_multilabel_targets,
     create_or_load_holdout_split,
     create_or_load_kfold_splits,
@@ -31,6 +32,7 @@ from .utils import (
 __all__ = [
     "AMINO_ACIDS",
     "ProteinFeatureExtractor",
+    "build_aspect_balanced_targets",
     "build_multilabel_targets",
     "create_or_load_holdout_split",
     "create_or_load_kfold_splits",
