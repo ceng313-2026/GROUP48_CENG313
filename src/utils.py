@@ -181,41 +181,125 @@ def compute_fmax(
     """
     if thresholds is None:
         thresholds = np.linspace(0.01, 0.95, 48)
+    thresholds_arr = np.asarray(thresholds, dtype=np.float64)
 
-    y_true_f = y_true.astype(np.float32)
+    y_true_f = np.asarray(y_true, dtype=np.float32)
+    y_prob_f = np.asarray(y_prob, dtype=np.float32)
+    n_proteins, n_terms = y_true_f.shape
+
     if weights is not None:
-        w = np.asarray(weights, dtype=np.float32).reshape(1, -1)
-        w = np.maximum(w, 1e-6)
+        w_1d = np.maximum(np.asarray(weights, dtype=np.float32).ravel(), 1e-6)
     else:
-        w = np.ones((1, y_true.shape[1]), dtype=np.float32)
+        w_1d = np.ones(n_terms, dtype=np.float32)
 
-    weighted_true = y_true_f * w
-    true_per_protein = weighted_true.sum(axis=1)
+    weighted_true = y_true_f * w_1d[None, :]
+    true_per_protein = weighted_true.sum(axis=1, dtype=np.float64)
     valid_rc_mask = true_per_protein > 0
+    n_valid_rc = int(np.sum(valid_rc_mask))
 
-    f_scores: List[float] = []
-    precisions: List[float] = []
-    recalls: List[float] = []
+    # Fast exact threshold sweep via histogram accumulation on nonzero probabilities
+    # when thresholds are sorted ascending (standard case).
+    is_sorted = bool(np.all(thresholds_arr[:-1] <= thresholds_arr[1:]))
+    if is_sorted and len(thresholds_arr) > 0:
+        t_min = float(thresholds_arr[0])
+        n_t = len(thresholds_arr)
+
+        # Accumulate into per-threshold bins using float64 to match per-threshold sums accurately
+        tp_bins = np.zeros((n_proteins, n_t), dtype=np.float64)
+        pred_bins = np.zeros((n_proteins, n_t), dtype=np.float64)
+
+        nz_rows, nz_cols = np.nonzero(y_prob_f >= t_min)
+        if len(nz_rows) > 0:
+            nz_probs = y_prob_f[nz_rows, nz_cols].astype(np.float64)
+            # Entry is active for all thresholds k <= max_k where thresholds[max_k] <= prob
+            max_k = np.searchsorted(thresholds_arr, nz_probs, side="right") - 1
+            active = max_k >= 0
+            if np.any(active):
+                r_act = nz_rows[active]
+                c_act = nz_cols[active]
+                k_act = max_k[active]
+                w_act = w_1d[c_act].astype(np.float64)
+                np.add.at(pred_bins, (r_act, k_act), w_act)
+                wt_act = weighted_true[r_act, c_act].astype(np.float64)
+                tp_mask = wt_act > 0
+                if np.any(tp_mask):
+                    np.add.at(tp_bins, (r_act[tp_mask], k_act[tp_mask]), wt_act[tp_mask])
+
+        # Reverse cumulative sum along thresholds gives exact sum for (y_prob >= t_k)
+        pred_cum = np.cumsum(pred_bins[:, ::-1], axis=1)[:, ::-1]
+        tp_cum = np.cumsum(tp_bins[:, ::-1], axis=1)[:, ::-1]
+
+        f_scores: List[float] = []
+        precisions: List[float] = []
+        recalls: List[float] = []
+
+        best_f = -1.0
+        best_t = 0.5
+        best_pr = 0.0
+        best_rc = 0.0
+
+        inv_true = np.zeros(n_proteins, dtype=np.float64)
+        inv_true[valid_rc_mask] = 1.0 / true_per_protein[valid_rc_mask]
+
+        for k, t in enumerate(thresholds_arr):
+            pred_k = pred_cum[:, k]
+            tp_k = tp_cum[:, k]
+            valid_pr = pred_k > 0
+            if np.any(valid_pr):
+                pr = float(np.mean(tp_k[valid_pr] / pred_k[valid_pr]))
+            else:
+                pr = 0.0
+
+            if n_valid_rc > 0:
+                rc = float(np.mean(tp_k[valid_rc_mask] * inv_true[valid_rc_mask]))
+            else:
+                rc = 0.0
+
+            f = (2.0 * pr * rc) / (pr + rc) if (pr + rc) > 0 else 0.0
+            f_scores.append(f)
+            precisions.append(pr)
+            recalls.append(rc)
+
+            if f > best_f:
+                best_f = f
+                best_t = float(t)
+                best_pr = pr
+                best_rc = rc
+
+        return {
+            "fmax": float(best_f),
+            "best_threshold": best_t,
+            "precision": best_pr,
+            "recall": best_rc,
+            "thresholds": thresholds_arr,
+            "f_scores": np.array(f_scores),
+            "precisions": np.array(precisions),
+            "recalls": np.array(recalls),
+        }
+
+    # Fallback for arbitrary unsorted threshold arrays
+    w = w_1d.reshape(1, -1)
+    f_scores = []
+    precisions = []
+    recalls = []
 
     best_f = -1.0
     best_t = 0.5
     best_pr = 0.0
     best_rc = 0.0
 
-    for t in thresholds:
-        pred_bin = (y_prob >= t).astype(np.float32)
+    for t in thresholds_arr:
+        pred_bin = (y_prob_f >= t).astype(np.float32)
         weighted_pred = pred_bin * w
         tp_per_protein = (pred_bin * weighted_true).sum(axis=1)
         pred_per_protein = weighted_pred.sum(axis=1)
 
-        # Precision averaged over proteins with at least one predicted term at threshold t
         valid_pr_mask = pred_per_protein > 0
         if np.any(valid_pr_mask):
             pr = float(np.mean(tp_per_protein[valid_pr_mask] / pred_per_protein[valid_pr_mask]))
         else:
             pr = 0.0
 
-        # Recall averaged over proteins with at least one ground-truth term
         if np.any(valid_rc_mask):
             rc = float(np.mean(tp_per_protein[valid_rc_mask] / true_per_protein[valid_rc_mask]))
         else:
@@ -237,7 +321,7 @@ def compute_fmax(
         "best_threshold": best_t,
         "precision": best_pr,
         "recall": best_rc,
-        "thresholds": thresholds,
+        "thresholds": thresholds_arr,
         "f_scores": np.array(f_scores),
         "precisions": np.array(precisions),
         "recalls": np.array(recalls),
@@ -303,3 +387,4 @@ def compute_ontology_fmax(
         df_res = pd.concat([df_res, pd.DataFrame([mean_row])], ignore_index=True)
 
     return df_res
+
