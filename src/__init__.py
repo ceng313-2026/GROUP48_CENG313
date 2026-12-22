@@ -21,8 +21,10 @@ from .data import (
 )
 
 from .homology import (
+    AspectTunedDiamondPredictor,
     DIAMOND_OUT_COLS,
     DiamondKNNPredictor,
+    TaxonomyPriorPredictor,
     build_diamond_db,
     extract_homology_features,
     find_diamond_binary,
@@ -53,8 +55,10 @@ from .utils import (
 
 __all__ = [
     "AMINO_ACIDS",
+    "AspectTunedDiamondPredictor",
     "DIAMOND_OUT_COLS",
     "DiamondKNNPredictor",
+    "TaxonomyPriorPredictor",
     "ProteinFeatureExtractor",
     "build_aspect_balanced_targets",
     "build_diamond_db",

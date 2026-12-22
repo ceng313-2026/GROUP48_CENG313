@@ -274,6 +274,7 @@ class DiamondKNNPredictor:
     - `bitscore`: classic DIAMONDScore, sum(w_i * y_ij) / sum(w_i), w_i = bitscore_i
     - `bitscore_damped`: sum(w_i * y_ij) / (sum(w_i) + alpha) to damp overconfidence on weak/single hits
     - `bitscore_pident`: w_i = bitscore_i * (pident_i / 100.0), with optional damping `alpha >= 0`
+    - `bitscore_pident_damped`: explicit damped bitscore * (pident / 100.0) weighting with `alpha >= 0`
     - `max_pident`: max_{i: y_ij = 1} (pident_i / 100.0)
     """
 
@@ -281,6 +282,7 @@ class DiamondKNNPredictor:
         "bitscore",
         "bitscore_damped",
         "bitscore_pident",
+        "bitscore_pident_damped",
         "max_pident",
     }
 
@@ -415,12 +417,21 @@ class DiamondKNNPredictor:
         min_pident: float = 0.0,
         no_hit_fallback: str = "zero",
         prior_scale: float = 1.0,
+        fallback_probs: Optional[np.ndarray] = None,
+        prior_damping: bool = False,
+        col_indices: Optional[np.ndarray | List[int]] = None,
     ) -> np.ndarray:
         """
         Score queries from pre-indexed hits returned by `prepare_indexed_hits`.
 
         Args:
-            no_hit_fallback: One of `'zero'` or `'prior'` (global training prior).
+            no_hit_fallback: One of `'zero'`, `'prior'` (global training prior or `fallback_probs`),
+                or `'taxonomy_prior'` (requires `fallback_probs` of shape `(n_queries, n_cols)`).
+            fallback_probs: Optional per-query prior matrix `(n_queries, n_cols)` or 1D `(n_cols,)`
+                for leak-free OOF global priors or taxonomy-conditional priors.
+            prior_damping: If True and strategy uses damping (`alpha > 0`), smoothly shrinks weak
+                hits toward the fallback prior via `(num + alpha * prior_scale * prior) / (denom + alpha)`.
+            col_indices: Optional subset of term column indices (e.g. a single GO aspect) to score.
         """
         if self.Y_train_csr_ is None or self.priors_ is None:
             raise RuntimeError("DiamondKNNPredictor must be fitted before scoring.")
@@ -428,12 +439,44 @@ class DiamondKNNPredictor:
             raise ValueError(
                 f"Unknown strategy '{strategy}'. Choose from {sorted(self.VALID_STRATEGIES)}."
             )
-        if no_hit_fallback not in {"zero", "prior"}:
-            raise ValueError("no_hit_fallback must be 'zero' or 'prior'.")
+        if no_hit_fallback not in {"zero", "prior", "taxonomy_prior"}:
+            raise ValueError(
+                "no_hit_fallback must be 'zero', 'prior', or 'taxonomy_prior'."
+            )
 
         n_queries = int(indexed_hits["n_queries"])
-        Y_csr = self.Y_train_csr_
-        n_out = self.n_terms_
+        if col_indices is not None:
+            cols_arr = np.asarray(col_indices, dtype=np.int64)
+            Y_csr = self.Y_train_csr_[:, cols_arr].tocsr()
+            base_priors = self.priors_[cols_arr]
+            n_out = len(cols_arr)
+        else:
+            cols_arr = None
+            Y_csr = self.Y_train_csr_
+            base_priors = self.priors_
+            n_out = self.n_terms_
+
+        # Resolve per-query or 1D fallback prior when requested
+        resolved_fallback: Optional[np.ndarray] = None
+        if no_hit_fallback == "taxonomy_prior":
+            if fallback_probs is None:
+                raise ValueError(
+                    "fallback_probs must be provided when no_hit_fallback='taxonomy_prior'."
+                )
+            fb = np.asarray(fallback_probs, dtype=np.float32)
+            if fb.ndim == 2 and cols_arr is not None and fb.shape[1] == self.n_terms_:
+                fb = fb[:, cols_arr]
+            resolved_fallback = fb
+        elif no_hit_fallback == "prior":
+            if fallback_probs is not None:
+                fb = np.asarray(fallback_probs, dtype=np.float32)
+                if fb.ndim == 2 and cols_arr is not None and fb.shape[1] == self.n_terms_:
+                    fb = fb[:, cols_arr]
+                elif fb.ndim == 1 and cols_arr is not None and fb.shape[0] == self.n_terms_:
+                    fb = fb[cols_arr]
+                resolved_fallback = fb
+            else:
+                resolved_fallback = base_priors
 
         q_idx = indexed_hits["q_idx"]
         s_idx = indexed_hits["s_idx"]
@@ -472,8 +515,11 @@ class DiamondKNNPredictor:
 
         probs = np.zeros((n_queries, n_out), dtype=np.float32)
         if len(q_idx) == 0:
-            if no_hit_fallback == "prior":
-                probs[:] = np.clip(self.priors_ * float(prior_scale), 0.0, 1.0)
+            if resolved_fallback is not None:
+                if resolved_fallback.ndim == 1:
+                    probs[:] = np.clip(resolved_fallback * float(prior_scale), 0.0, 1.0)
+                else:
+                    probs[:] = np.clip(resolved_fallback * float(prior_scale), 0.0, 1.0)
             return probs
 
         n_train = Y_csr.shape[0]
@@ -501,7 +547,7 @@ class DiamondKNNPredictor:
         else:
             if strategy in {"bitscore", "bitscore_damped"}:
                 weights = bitscore.astype(np.float32)
-            else:  # bitscore_pident
+            else:  # bitscore_pident / bitscore_pident_damped
                 weights = (bitscore * (pident / 100.0)).astype(np.float32)
 
             eff_alpha = 0.0 if strategy == "bitscore" else float(max(alpha, 0.0))
@@ -515,12 +561,28 @@ class DiamondKNNPredictor:
             denom = np.asarray(W.sum(axis=1)).ravel().astype(np.float32)
             has_hit = denom > 0.0
             if np.any(has_hit):
-                probs[has_hit] = num[has_hit] / (denom[has_hit, None] + eff_alpha)
+                if prior_damping and eff_alpha > 0.0 and resolved_fallback is not None:
+                    if resolved_fallback.ndim == 1:
+                        prior_term = (eff_alpha * float(prior_scale)) * resolved_fallback[None, :]
+                    else:
+                        prior_term = (eff_alpha * float(prior_scale)) * resolved_fallback[has_hit]
+                    probs[has_hit] = (num[has_hit] + prior_term) / (
+                        denom[has_hit, None] + eff_alpha
+                    )
+                else:
+                    probs[has_hit] = num[has_hit] / (denom[has_hit, None] + eff_alpha)
 
-        if no_hit_fallback == "prior":
+        if resolved_fallback is not None:
             no_hit = ~has_hit
             if np.any(no_hit):
-                probs[no_hit] = np.clip(self.priors_ * float(prior_scale), 0.0, 1.0)
+                if resolved_fallback.ndim == 1:
+                    probs[no_hit] = np.clip(
+                        resolved_fallback * float(prior_scale), 0.0, 1.0
+                    )
+                else:
+                    probs[no_hit] = np.clip(
+                        resolved_fallback[no_hit] * float(prior_scale), 0.0, 1.0
+                    )
 
         np.clip(probs, 0.0, 1.0, out=probs)
         return probs
@@ -539,6 +601,9 @@ class DiamondKNNPredictor:
         prior_scale: float = 1.0,
         query_folds: Optional[np.ndarray] = None,
         train_folds: Optional[np.ndarray] = None,
+        fallback_probs: Optional[np.ndarray] = None,
+        prior_damping: bool = False,
+        col_indices: Optional[np.ndarray | List[int]] = None,
     ) -> np.ndarray:
         """
         End-to-end convenience wrapper combining `prepare_indexed_hits` and `predict_from_indexed`.
@@ -559,7 +624,180 @@ class DiamondKNNPredictor:
             min_pident=min_pident,
             no_hit_fallback=no_hit_fallback,
             prior_scale=prior_scale,
+            fallback_probs=fallback_probs,
+            prior_damping=prior_damping,
+            col_indices=col_indices,
         )
+
+
+class TaxonomyPriorPredictor:
+    """
+    Empirical Bayes taxonomy-conditional GO prior:
+
+        p(t | taxon) = (count_{taxon, t} + m * p_global_t) / (n_taxon + m)
+
+    Strictly fitted on the training fold. Unseen taxa automatically shrink to `p_global_t`.
+    """
+
+    def __init__(self, smoothing_m: float = 15.0) -> None:
+        self.smoothing_m = float(smoothing_m)
+        self.p_global_: Optional[np.ndarray] = None
+        self.taxon_counts_: Dict[str, int] = {}
+        self.taxon_label_sums_: Dict[str, np.ndarray] = {}
+        self.n_terms_: int = 0
+
+    def fit(
+        self,
+        taxon_ids: Iterable[str | int],
+        Y_train: np.ndarray | sparse.spmatrix,
+    ) -> "TaxonomyPriorPredictor":
+        tax_arr = np.asarray([str(t) for t in taxon_ids], dtype=object)
+        if sparse.issparse(Y_train):
+            Y_arr = Y_train.toarray().astype(np.float32)
+        else:
+            Y_arr = np.asarray(Y_train, dtype=np.float32)
+
+        if len(tax_arr) != Y_arr.shape[0]:
+            raise ValueError(
+                f"Length mismatch: taxon_ids={len(tax_arr)} vs Y_train={Y_arr.shape[0]}."
+            )
+
+        self.n_terms_ = int(Y_arr.shape[1])
+        self.p_global_ = Y_arr.mean(axis=0, dtype=np.float64).astype(np.float32)
+
+        # Group indices by taxon_id for fast exact count accumulation
+        uniq_taxa, inv = np.unique(tax_arr, return_inverse=True)
+        counts = np.bincount(inv)
+
+        self.taxon_counts_ = {}
+        self.taxon_label_sums_ = {}
+        # Build sparse indicator matrix (n_taxa, n_train) -> single matrix multiply
+        indicator = sparse.csr_matrix(
+            (np.ones(len(inv), dtype=np.float32), (inv, np.arange(len(inv)))),
+            shape=(len(uniq_taxa), len(inv)),
+            dtype=np.float32,
+        )
+        label_sums = (indicator @ Y_arr).astype(np.float32)
+        for i, tax in enumerate(uniq_taxa):
+            self.taxon_counts_[str(tax)] = int(counts[i])
+            self.taxon_label_sums_[str(tax)] = label_sums[i]
+
+        return self
+
+    def predict_proba(
+        self,
+        taxon_ids: Iterable[str | int],
+        smoothing_m: Optional[float] = None,
+    ) -> np.ndarray:
+        if self.p_global_ is None:
+            raise RuntimeError("TaxonomyPriorPredictor must be fitted before predict_proba.")
+
+        m = float(self.smoothing_m if smoothing_m is None else smoothing_m)
+        tax_list = [str(t) for t in taxon_ids]
+        n = len(tax_list)
+        out = np.empty((n, self.n_terms_), dtype=np.float32)
+
+        # Cache per unique query taxon to avoid recomputing for frequent species
+        cache: Dict[str, np.ndarray] = {}
+        m_global = m * self.p_global_
+        for tax in set(tax_list):
+            n_tax = self.taxon_counts_.get(tax, 0)
+            if n_tax > 0:
+                cache[tax] = (
+                    (self.taxon_label_sums_[tax] + m_global) / (float(n_tax) + m)
+                ).astype(np.float32)
+            else:
+                cache[tax] = self.p_global_
+
+        for i, tax in enumerate(tax_list):
+            out[i] = cache[tax]
+
+        np.clip(out, 0.0, 1.0, out=out)
+        return out
+
+    @staticmethod
+    def fit_predict_oof(
+        taxon_ids: Iterable[str | int],
+        Y_train: np.ndarray,
+        fold_assignments: np.ndarray,
+        smoothing_m: float = 15.0,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Compute strictly leak-free 5-fold OOF taxonomy-conditional priors AND leak-free
+        OOF global priors (each fold uses only the other folds).
+
+        Returns:
+            (oof_tax_prior, oof_global_prior) each of shape `(N_train, K)`.
+        """
+        tax_arr = np.asarray([str(t) for t in taxon_ids], dtype=object)
+        folds = np.asarray(fold_assignments, dtype=np.int32)
+        n, k = Y_train.shape
+        oof_tax = np.zeros((n, k), dtype=np.float32)
+        oof_global = np.zeros((n, k), dtype=np.float32)
+
+        for f in np.unique(folds):
+            va_mask = folds == f
+            tr_mask = ~va_mask
+            model = TaxonomyPriorPredictor(smoothing_m=smoothing_m).fit(
+                tax_arr[tr_mask], Y_train[tr_mask]
+            )
+            oof_tax[va_mask] = model.predict_proba(tax_arr[va_mask], smoothing_m=smoothing_m)
+            assert model.p_global_ is not None
+            oof_global[va_mask] = model.p_global_[None, :]
+
+        return oof_tax, oof_global
+
+
+class AspectTunedDiamondPredictor:
+    """
+    Applies aspect-specific (`P`, `C`, `F`) DIAMOND k-NN configurations learned strictly
+    on 5-fold OOF to assemble full multi-ontology predictions cleanly.
+    """
+
+    def __init__(
+        self,
+        knn_predictor: DiamondKNNPredictor,
+        aspect_configs: Dict[str, Dict[str, Any]],
+    ) -> None:
+        self.knn = knn_predictor
+        self.aspect_configs = {asp: dict(cfg) for asp, cfg in aspect_configs.items()}
+
+    def predict_from_indexed(
+        self,
+        indexed_hits: Dict[str, Any],
+        aspect_to_cols: Dict[str, List[int]],
+        global_fallback_probs: Optional[np.ndarray] = None,
+        tax_fallback_probs: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        n_queries = int(indexed_hits["n_queries"])
+        n_terms = self.knn.n_terms_
+        out = np.zeros((n_queries, n_terms), dtype=np.float32)
+
+        for asp, cols in aspect_to_cols.items():
+            cfg = self.aspect_configs[asp]
+            fb_mode = str(cfg.get("no_hit_fallback", "zero"))
+            fb_probs = None
+            if fb_mode == "taxonomy_prior":
+                fb_probs = tax_fallback_probs
+            elif fb_mode == "prior":
+                fb_probs = global_fallback_probs
+
+            asp_probs = self.knn.predict_from_indexed(
+                indexed_hits=indexed_hits,
+                strategy=str(cfg["strategy"]),
+                alpha=float(cfg.get("alpha", 0.0)),
+                top_k=int(cfg["top_k"]) if cfg.get("top_k") is not None else None,
+                evalue_max=float(cfg["evalue_max"]) if cfg.get("evalue_max") is not None else None,
+                min_pident=float(cfg.get("min_pident", 0.0)),
+                no_hit_fallback=fb_mode,
+                prior_scale=float(cfg.get("prior_scale", 1.0)),
+                fallback_probs=fb_probs,
+                prior_damping=bool(cfg.get("prior_damping", False)),
+                col_indices=cols,
+            )
+            out[:, cols] = asp_probs
+
+        return out
 
 
 def extract_homology_features(
@@ -567,9 +805,17 @@ def extract_homology_features(
     query_ids: Iterable[str],
     exclude_self: bool = True,
     out_csv: Optional[str | Path] = None,
+    query_folds: Optional[np.ndarray] = None,
+    train_ids: Optional[Iterable[str]] = None,
+    train_folds: Optional[np.ndarray] = None,
 ) -> pd.DataFrame:
     """
-    Summarize per-query DIAMOND homology strength for downstream analysis and ensembling.
+    Summarize per-query DIAMOND homology strength for Phase 4 adaptive ensembling
+    and error analysis.
+
+    When `query_folds` and `train_folds` (with `train_ids`, defaulting to `query_ids`)
+    are provided, excludes same-fold hits (`fold(qseqid) == fold(sseqid)`) for strictly
+    leak-free cross-fold OOF homology feature extraction.
 
     Columns: `['EntryID', 'max_pident', 'max_bitscore', 'num_hits', 'mean_top5_bitscore', 'has_hit']`.
     """
@@ -589,7 +835,21 @@ def extract_homology_features(
 
         q_to_idx = {pid: idx for idx, pid in enumerate(query_list)}
         q_mapped = df["qseqid"].map(q_to_idx)
-        df = df.loc[q_mapped.notna()].copy()
+        valid_mask = q_mapped.notna()
+
+        if query_folds is not None and train_folds is not None:
+            s_id_list = [str(pid) for pid in (train_ids if train_ids is not None else query_list)]
+            s_to_idx = {pid: idx for idx, pid in enumerate(s_id_list)}
+            s_mapped = df["sseqid"].map(s_to_idx)
+            valid_mask &= s_mapped.notna()
+            df = df.loc[valid_mask].copy()
+            q_arr = q_mapped.loc[valid_mask].to_numpy(dtype=np.int32)
+            s_arr = s_mapped.loc[valid_mask].to_numpy(dtype=np.int32)
+            qf = np.asarray(query_folds, dtype=np.int32)[q_arr]
+            sf = np.asarray(train_folds, dtype=np.int32)[s_arr]
+            df = df.iloc[qf != sf]
+        else:
+            df = df.loc[valid_mask].copy()
 
         # Deduplicate per (query, subject) keeping strongest HSP
         df = df.sort_values(["qseqid", "bitscore"], ascending=[True, False])
