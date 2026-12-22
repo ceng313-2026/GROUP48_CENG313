@@ -20,6 +20,18 @@ from .data import (
     summarize_tables_overview,
 )
 
+from .homology import (
+    DIAMOND_OUT_COLS,
+    DiamondKNNPredictor,
+    build_diamond_db,
+    extract_homology_features,
+    find_diamond_binary,
+    get_diamond_version,
+    load_diamond_hits,
+    run_diamond_search,
+    write_fasta,
+)
+
 from .models import NaiveFrequencyBaseline, RidgeMultilabelBaseline, TorchMLPBaseline
 
 from .ontology import (
@@ -41,15 +53,22 @@ from .utils import (
 
 __all__ = [
     "AMINO_ACIDS",
+    "DIAMOND_OUT_COLS",
+    "DiamondKNNPredictor",
     "ProteinFeatureExtractor",
     "build_aspect_balanced_targets",
+    "build_diamond_db",
     "build_multilabel_targets",
     "create_or_load_holdout_split",
     "create_or_load_kfold_splits",
     "extract_aac_features",
+    "extract_homology_features",
+    "find_diamond_binary",
     "get_default_data_dir",
+    "get_diamond_version",
     "inspect_dataset_duplicates",
     "inspect_non_canonical_amino_acids",
+    "load_diamond_hits",
     "load_ia_weights",
     "load_taxonomy",
     "load_train_terms",
@@ -57,7 +76,9 @@ __all__ = [
     "parse_fasta",
     "parse_go_obo_summary",
     "resolve_data_paths",
+    "run_diamond_search",
     "summarize_tables_overview",
+    "write_fasta",
     "plot_aspect_and_top_terms",
     "plot_long_tail_and_labels_per_protein",
     "plot_sequence_length_and_aa_composition",
