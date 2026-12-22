@@ -22,6 +22,16 @@ from .data import (
 
 from .models import NaiveFrequencyBaseline, RidgeMultilabelBaseline, TorchMLPBaseline
 
+from .ontology import (
+    GOGraph,
+    build_selected_ancestors,
+    count_true_path_violations,
+    parse_go_obo,
+    propagate_ground_truth_targets,
+    propagate_predictions,
+    verify_propagation,
+)
+
 from .utils import (
     plot_aspect_and_top_terms,
     plot_long_tail_and_labels_per_protein,
@@ -54,5 +64,12 @@ __all__ = [
     "plot_taxonomy_and_ia",
     "NaiveFrequencyBaseline",
     "RidgeMultilabelBaseline",
-    "TorchMLPBaseline"
+    "TorchMLPBaseline",
+    "GOGraph",
+    "build_selected_ancestors",
+    "count_true_path_violations",
+    "parse_go_obo",
+    "propagate_ground_truth_targets",
+    "propagate_predictions",
+    "verify_propagation",
 ]
