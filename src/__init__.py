@@ -34,6 +34,11 @@ from .homology import (
     write_fasta,
 )
 
+from .features import (
+    EnrichedProteinFeatureExtractor,
+    extract_sequence_physicochemical_features,
+)
+
 from .models import NaiveFrequencyBaseline, RidgeMultilabelBaseline, TorchMLPBaseline
 
 from .ontology import (
@@ -58,6 +63,7 @@ __all__ = [
     "AspectTunedDiamondPredictor",
     "DIAMOND_OUT_COLS",
     "DiamondKNNPredictor",
+    "EnrichedProteinFeatureExtractor",
     "TaxonomyPriorPredictor",
     "ProteinFeatureExtractor",
     "build_aspect_balanced_targets",
@@ -67,6 +73,7 @@ __all__ = [
     "create_or_load_kfold_splits",
     "extract_aac_features",
     "extract_homology_features",
+    "extract_sequence_physicochemical_features",
     "find_diamond_binary",
     "get_default_data_dir",
     "get_diamond_version",
