@@ -39,7 +39,13 @@ from .features import (
     extract_sequence_physicochemical_features,
 )
 
-from .models import NaiveFrequencyBaseline, RidgeMultilabelBaseline, TorchMLPBaseline
+from .models import (
+    FastRidgeMultilabel,
+    NaiveFrequencyBaseline,
+    ResidualMLPClassifier,
+    RidgeMultilabelBaseline,
+    TorchMLPBaseline,
+)
 
 from .ontology import (
     GOGraph,
@@ -95,6 +101,8 @@ __all__ = [
     "plot_sequence_length_and_aa_composition",
     "plot_taxonomy_and_ia",
     "NaiveFrequencyBaseline",
+    "FastRidgeMultilabel",
+    "ResidualMLPClassifier",
     "RidgeMultilabelBaseline",
     "TorchMLPBaseline",
     "GOGraph",
