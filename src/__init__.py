@@ -47,6 +47,16 @@ from .models import (
     TorchMLPBaseline,
 )
 
+from .ensemble import (
+    HOMOLOGY_BUCKET_ORDER,
+    PerAspectWeightedEnsemble,
+    SimilarityGatedEnsemble,
+    assign_homology_buckets,
+    compute_fmax_fast,
+    evaluate_at_fixed_thresholds,
+    evaluate_by_homology_buckets,
+)
+
 from .ontology import (
     GOGraph,
     build_selected_ancestors,
@@ -112,4 +122,11 @@ __all__ = [
     "propagate_ground_truth_targets",
     "propagate_predictions",
     "verify_propagation",
+    "HOMOLOGY_BUCKET_ORDER",
+    "PerAspectWeightedEnsemble",
+    "SimilarityGatedEnsemble",
+    "assign_homology_buckets",
+    "compute_fmax_fast",
+    "evaluate_at_fixed_thresholds",
+    "evaluate_by_homology_buckets",
 ]
