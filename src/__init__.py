@@ -67,6 +67,18 @@ from .ontology import (
     verify_propagation,
 )
 
+from .embeddings import (
+    PLM_REGISTRY,
+    PLMEmbeddingExtractor,
+    compute_id_list_sha256,
+    load_and_verify_embeddings,
+    load_annotated_train_sequences,
+    resolve_default_data_and_ref_dirs,
+    save_embeddings_with_metadata,
+    slice_sequence_windows,
+    split_embeddings_by_holdout,
+)
+
 from .utils import (
     plot_aspect_and_top_terms,
     plot_long_tail_and_labels_per_protein,
@@ -129,4 +141,13 @@ __all__ = [
     "compute_fmax_fast",
     "evaluate_at_fixed_thresholds",
     "evaluate_by_homology_buckets",
+    "PLM_REGISTRY",
+    "PLMEmbeddingExtractor",
+    "compute_id_list_sha256",
+    "load_and_verify_embeddings",
+    "load_annotated_train_sequences",
+    "resolve_default_data_and_ref_dirs",
+    "save_embeddings_with_metadata",
+    "slice_sequence_windows",
+    "split_embeddings_by_holdout",
 ]
