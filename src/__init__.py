@@ -79,6 +79,12 @@ from .embeddings import (
     split_embeddings_by_holdout,
 )
 
+from .plm_models import (
+    PLMCosineKNN,
+    concat_normalized_streams,
+    normalize_embedding_streams,
+)
+
 from .utils import (
     plot_aspect_and_top_terms,
     plot_long_tail_and_labels_per_protein,
@@ -150,4 +156,7 @@ __all__ = [
     "save_embeddings_with_metadata",
     "slice_sequence_windows",
     "split_embeddings_by_holdout",
+    "PLMCosineKNN",
+    "concat_normalized_streams",
+    "normalize_embedding_streams",
 ]
