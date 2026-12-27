@@ -83,6 +83,739 @@ def concat_normalized_streams(
     return np.hstack(streams).astype(np.float32)
 
 
+def _build_term_loss_weights(
+    output_dim: int,
+    loss_type: str,
+    ia_weights: Optional[np.ndarray],
+    aspect_indices: Optional[Dict[str, List[int]]],
+    ia_beta: float = 1.0,
+) -> Optional[np.ndarray]:
+    if loss_type == "bce" or ia_weights is None:
+        return None
+    ia = np.maximum(np.asarray(ia_weights, dtype=np.float32).ravel(), 0.0)
+    w = np.ones(output_dim, dtype=np.float32)
+    if loss_type == "ia_bce":
+        if aspect_indices:
+            for cols in aspect_indices.values():
+                sub = ia[cols]
+                max_ia = max(float(sub.max()), 1e-6)
+                raw = 1.0 + ia_beta * (sub / max_ia)
+                w[cols] = raw / max(float(raw.mean()), 1e-6)
+        else:
+            max_ia = max(float(ia.max()), 1e-6)
+            raw = 1.0 + ia_beta * (ia / max_ia)
+            w = raw / max(float(raw.mean()), 1e-6)
+    elif loss_type == "ia_norm":
+        if aspect_indices:
+            for cols in aspect_indices.values():
+                sub = ia[cols] + 0.1
+                w[cols] = sub / max(float(sub.mean()), 1e-6)
+        else:
+            sub = ia + 0.1
+            w = sub / max(float(sub.mean()), 1e-6)
+    else:
+        raise ValueError(f"Unsupported loss_type '{loss_type}'.")
+    return w.astype(np.float32)
+
+
+class _EMAHelper:
+    """Lightweight Exponential Moving Average tracker for PyTorch model weights."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.992) -> None:
+        self.decay = float(decay)
+        self.shadow: Dict[str, torch.Tensor] = {
+            k: v.detach().clone() for k, v in model.state_dict().items()
+        }
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        msd = model.state_dict()
+        d = self.decay
+        for k, v in msd.items():
+            if v.is_floating_point():
+                self.shadow[k].mul_(d).add_(v.detach(), alpha=1.0 - d)
+            else:
+                self.shadow[k].copy_(v.detach())
+
+    def cpu_state_dict(self) -> Dict[str, torch.Tensor]:
+        return {k: v.detach().cpu().clone() for k, v in self.shadow.items()}
+
+
+# ==============================================================================
+# 1. PLMResidualMLP (Pre-Norm Residual Bottleneck MLP with Aspect Heads + Mixup)
+# ==============================================================================
+
+
+class _PreNormResBlock(nn.Module):
+    """Pre-Norm Residual FFN with gated SiLU expansion and residual scaling."""
+
+    def __init__(self, dim: int, expansion: float = 1.5, dropout: float = 0.35) -> None:
+        super().__init__()
+        inner = int(round(dim * expansion))
+        self.norm = nn.LayerNorm(dim)
+        self.fc1 = nn.Linear(dim, inner * 2)  # SwiGLU split
+        self.drop1 = nn.Dropout(dropout)
+        self.fc2 = nn.Linear(inner, dim)
+        self.drop2 = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm(x)
+        u, v = self.fc1(h).chunk(2, dim=-1)
+        h = F.silu(u) * v
+        h = self.drop2(self.fc2(self.drop1(h)))
+        return x + h
+
+
+class _AspectMultiHead(nn.Module):
+    """Dedicated aspect-specific prediction heads (`P`, `C`, `F`) reassembled into target order."""
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        output_dim: int,
+        head_dim: int = 512,
+        head_dropout: float = 0.25,
+        aspect_indices: Optional[Dict[str, List[int]]] = None,
+    ) -> None:
+        super().__init__()
+        self.output_dim = int(output_dim)
+        self.aspect_names_: List[str] = []
+        self.aspect_cols_: Dict[str, List[int]] = {}
+        if aspect_indices is not None and len(aspect_indices) > 0:
+            self.multi_head = True
+            self.aspect_names_ = sorted(aspect_indices.keys())
+            self.heads = nn.ModuleDict()
+            concat_order: List[int] = []
+            for asp in self.aspect_names_:
+                cols = [int(c) for c in aspect_indices[asp]]
+                self.aspect_cols_[asp] = cols
+                concat_order.extend(cols)
+                self.heads[asp] = nn.Sequential(
+                    nn.LayerNorm(hidden_dim),
+                    nn.Linear(hidden_dim, head_dim),
+                    nn.LayerNorm(head_dim),
+                    nn.SiLU(),
+                    nn.Dropout(head_dropout),
+                    nn.Linear(head_dim, len(cols)),
+                )
+            if len(concat_order) != output_dim:
+                raise ValueError(
+                    f"aspect_indices count ({len(concat_order)}) != output_dim ({output_dim})."
+                )
+            inv_perm = np.empty(output_dim, dtype=np.int64)
+            for pos, orig_col in enumerate(concat_order):
+                inv_perm[orig_col] = pos
+            self.register_buffer("inv_perm", torch.from_numpy(inv_perm))
+            self.single_head = None
+        else:
+            self.multi_head = False
+            self.heads = None
+            self.single_head = nn.Sequential(
+                nn.LayerNorm(hidden_dim),
+                nn.Linear(hidden_dim, output_dim),
+            )
+
+    @torch.no_grad()
+    def init_prior_bias(self, y_prior: np.ndarray) -> None:
+        """Initialize output biases to log-odds of training label priors for instant convergence."""
+        p = np.clip(np.asarray(y_prior, dtype=np.float32).ravel(), 1e-4, 1.0 - 1e-4)
+        logits = np.log(p / (1.0 - p)).astype(np.float32)
+        if self.multi_head and self.heads is not None:
+            for asp in self.aspect_names_:
+                cols = self.aspect_cols_[asp]
+                last_lin = self.heads[asp][-1]
+                assert isinstance(last_lin, nn.Linear)
+                last_lin.bias.copy_(torch.from_numpy(logits[cols]).to(last_lin.bias.device))
+        elif self.single_head is not None:
+            last_lin = self.single_head[-1]
+            assert isinstance(last_lin, nn.Linear)
+            last_lin.bias.copy_(torch.from_numpy(logits).to(last_lin.bias.device))
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        if self.multi_head:
+            assert self.heads is not None
+            parts = [self.heads[asp](h) for asp in self.aspect_names_]
+            return torch.cat(parts, dim=1).index_select(1, self.inv_perm)
+        assert self.single_head is not None
+        return self.single_head(h)
+
+
+class _PLMResidualNet(nn.Module):
+    def __init__(
+        self,
+        input_dim: int,
+        output_dim: int,
+        hidden_dim: int = 1024,
+        num_blocks: int = 3,
+        expansion: float = 1.5,
+        dropout: float = 0.30,
+        input_dropout: float = 0.15,
+        noise_std: float = 0.04,
+        head_dim: int = 512,
+        head_dropout: float = 0.25,
+        aspect_indices: Optional[Dict[str, List[int]]] = None,
+    ) -> None:
+        super().__init__()
+        self.noise_std = float(noise_std)
+        self.in_norm = nn.LayerNorm(input_dim)
+        self.in_drop = nn.Dropout(input_dropout) if input_dropout > 0 else nn.Identity()
+        self.in_proj = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+        )
+        self.blocks = nn.ModuleList(
+            [_PreNormResBlock(hidden_dim, expansion=expansion, dropout=dropout) for _ in range(num_blocks)]
+        )
+        self.head = _AspectMultiHead(
+            hidden_dim=hidden_dim,
+            output_dim=output_dim,
+            head_dim=head_dim,
+            head_dropout=head_dropout,
+            aspect_indices=aspect_indices,
+        )
+
+    def init_prior_bias(self, y_prior: np.ndarray) -> None:
+        self.head.init_prior_bias(y_prior)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Apply LayerNorm FIRST so features are unit-variance before adding Gaussian noise
+        h = self.in_norm(x)
+        if self.training and self.noise_std > 0.0:
+            h = h + torch.randn_like(h) * self.noise_std
+        h = self.in_proj(self.in_drop(h))
+        for blk in self.blocks:
+            h = blk(h)
+        return self.head(h)
+
+
+class PLMResidualMLP:
+    """
+    Deep Pre-Norm SwiGLU Residual MLP on PLM embeddings with:
+      - Per-stream L2 normalization
+      - Embedding Gaussian noise + multi-label Mixup augmentation
+      - Cosine LR with linear warmup + Exponential Moving Average (EMA)
+      - Per-aspect (`P`, `C`, `F`) early stopping & checkpointing on exact OOF IA-F_max
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int = 1024,
+        num_blocks: int = 3,
+        expansion: float = 1.5,
+        dropout: float = 0.30,
+        input_dropout: float = 0.15,
+        head_dim: int = 512,
+        head_dropout: float = 0.25,
+        lr: float = 1.0e-3,
+        weight_decay: float = 1.0e-2,
+        batch_size: int = 256,
+        epochs: int = 26,
+        warmup_epochs: int = 1,
+        patience: int = 6,
+        noise_std: float = 0.04,
+        mixup_alpha: float = 0.2,
+        mixup_prob: float = 0.25,
+        ema_decay: float = 0.98,
+        loss_type: str = "bce",
+        ia_beta: float = 1.0,
+        grad_clip: float = 1.0,
+        seed: int = 42,
+        device: Optional[str] = None,
+    ) -> None:
+        self.hidden_dim = int(hidden_dim)
+        self.num_blocks = int(num_blocks)
+        self.expansion = float(expansion)
+        self.dropout = float(dropout)
+        self.input_dropout = float(input_dropout)
+        self.head_dim = int(head_dim)
+        self.head_dropout = float(head_dropout)
+        self.lr = float(lr)
+        self.weight_decay = float(weight_decay)
+        self.batch_size = int(batch_size)
+        self.epochs = int(epochs)
+        self.warmup_epochs = int(warmup_epochs)
+        self.patience = int(patience)
+        self.noise_std = float(noise_std)
+        self.mixup_alpha = float(mixup_alpha)
+        self.mixup_prob = float(mixup_prob)
+        self.ema_decay = float(ema_decay)
+        self.loss_type = loss_type
+        self.ia_beta = float(ia_beta)
+        self.grad_clip = float(grad_clip)
+        self.seed = int(seed)
+        self.device = device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+
+        self.model_: Optional[_PLMResidualNet] = None
+        self.aspect_indices_: Optional[Dict[str, List[int]]] = None
+        self.best_aspect_states_: Dict[str, Dict[str, torch.Tensor]] = {}
+        self.best_aspect_epochs_: Dict[str, int] = {}
+        self.best_aspect_scores_: Dict[str, float] = {}
+        self.history_: Dict[str, Any] = {}
+
+    def _build_network(
+        self,
+        input_dim: int,
+        output_dim: int,
+        aspect_indices: Optional[Dict[str, List[int]]],
+    ) -> nn.Module:
+        return _PLMResidualNet(
+            input_dim=input_dim,
+            output_dim=output_dim,
+            hidden_dim=self.hidden_dim,
+            num_blocks=self.num_blocks,
+            expansion=self.expansion,
+            dropout=self.dropout,
+            input_dropout=self.input_dropout,
+            noise_std=self.noise_std,
+            head_dim=self.head_dim,
+            head_dropout=self.head_dropout,
+            aspect_indices=aspect_indices,
+        )
+
+    def fit(
+        self,
+        X_train: Union[np.ndarray, Sequence[np.ndarray], Dict[str, np.ndarray]],
+        Y_train: np.ndarray,
+        X_val: Optional[Union[np.ndarray, Sequence[np.ndarray], Dict[str, np.ndarray]]] = None,
+        Y_val: Optional[np.ndarray] = None,
+        aspect_indices: Optional[Dict[str, List[int]]] = None,
+        ia_weights: Optional[np.ndarray] = None,
+        verbose: bool = True,
+    ) -> "PLMResidualMLP":
+        torch.manual_seed(self.seed)
+        np.random.seed(self.seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(self.seed)
+
+        X_tr = concat_normalized_streams(X_train)
+        Y_tr = np.asarray(Y_train, dtype=np.float32)
+        input_dim = X_tr.shape[1]
+        output_dim = Y_tr.shape[1]
+        self.aspect_indices_ = (
+            {k: [int(c) for c in v] for k, v in aspect_indices.items()}
+            if aspect_indices is not None
+            else None
+        )
+
+        self.model_ = self._build_network(input_dim, output_dim, self.aspect_indices_).to(self.device)
+        if hasattr(self.model_, "init_prior_bias"):
+            self.model_.init_prior_bias(Y_tr.mean(axis=0))
+        ema: Optional[_EMAHelper] = None
+
+        term_w_np = _build_term_loss_weights(
+            output_dim, self.loss_type, ia_weights, self.aspect_indices_, self.ia_beta
+        )
+        term_w_t = (
+            torch.from_numpy(term_w_np).to(self.device).unsqueeze(0)
+            if term_w_np is not None
+            else None
+        )
+
+        use_pin = self.device.startswith("cuda")
+        tr_ds = TensorDataset(torch.from_numpy(X_tr), torch.from_numpy(Y_tr))
+        tr_loader = DataLoader(
+            tr_ds,
+            batch_size=self.batch_size,
+            shuffle=True,
+            pin_memory=use_pin,
+            drop_last=False,
+        )
+
+        optimizer = torch.optim.AdamW(
+            self.model_.parameters(), lr=self.lr, weight_decay=self.weight_decay
+        )
+
+        def _lr_lambda(ep_idx: int) -> float:
+            if ep_idx < self.warmup_epochs:
+                return float(ep_idx + 1) / float(max(self.warmup_epochs, 1))
+            prog = float(ep_idx - self.warmup_epochs) / float(
+                max(self.epochs - self.warmup_epochs, 1)
+            )
+            return 0.02 + 0.98 * 0.5 * (1.0 + float(np.cos(np.pi * min(prog, 1.0))))
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
+
+        has_val = X_val is not None and Y_val is not None
+        evaluators: Dict[str, _GPUAspectEvaluator] = {}
+        eval_groups: Dict[str, List[int]] = {}
+        stale_counts: Dict[str, int] = {}
+
+        if has_val:
+            X_v = concat_normalized_streams(X_val)
+            Y_v = np.asarray(Y_val, dtype=np.float32)
+            va_ds = TensorDataset(torch.from_numpy(X_v))
+            va_loader = DataLoader(
+                va_ds, batch_size=self.batch_size * 2, shuffle=False, pin_memory=use_pin
+            )
+            Y_v_t = torch.from_numpy(Y_v).to(self.device)
+            eval_ia_np = (
+                np.maximum(np.asarray(ia_weights, dtype=np.float32).ravel(), 1e-6)
+                if ia_weights is not None
+                else np.ones(output_dim, dtype=np.float32)
+            )
+            eval_groups = (
+                self.aspect_indices_
+                if self.aspect_indices_ is not None
+                else {"ALL": list(range(output_dim))}
+            )
+            for g, cols in eval_groups.items():
+                evaluators[g] = _GPUAspectEvaluator(
+                    Y_v[:, cols], eval_ia_np[cols], device=self.device
+                )
+            self.best_aspect_states_ = {}
+            self.best_aspect_epochs_ = {g: 0 for g in eval_groups}
+            self.best_aspect_scores_ = {g: -1.0 for g in eval_groups}
+            stale_counts = {g: 0 for g in eval_groups}
+
+        self.history_ = {
+            "train_loss": [],
+            "val_loss": [],
+            "val_ia_fmax_mean": [],
+            "val_ia_fmax_by_aspect": {g: [] for g in eval_groups},
+        }
+        rng = np.random.default_rng(self.seed + 1000)
+
+        for epoch in range(1, self.epochs + 1):
+            self.model_.train()
+            running_loss = 0.0
+            for xb, yb in tr_loader:
+                xb = xb.to(self.device, non_blocking=use_pin)
+                yb = yb.to(self.device, non_blocking=use_pin)
+
+                # Multi-label embedding Mixup (Gaussian noise is applied post-LayerNorm inside model)
+                if self.mixup_alpha > 0.0 and self.mixup_prob > 0.0 and rng.random() < self.mixup_prob:
+                    lam = float(rng.beta(self.mixup_alpha, self.mixup_alpha))
+                    perm = torch.randperm(xb.size(0), device=xb.device)
+                    xb = lam * xb + (1.0 - lam) * xb[perm]
+                    yb = lam * yb + (1.0 - lam) * yb[perm]
+
+                optimizer.zero_grad(set_to_none=True)
+                logits = self.model_(xb)
+                if term_w_t is not None:
+                    loss = (
+                        F.binary_cross_entropy_with_logits(logits, yb, reduction="none") * term_w_t
+                    ).mean()
+                else:
+                    loss = F.binary_cross_entropy_with_logits(logits, yb)
+
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"Non-finite training loss at epoch {epoch}.")
+                loss.backward()
+                if self.grad_clip > 0.0:
+                    nn.utils.clip_grad_norm_(self.model_.parameters(), self.grad_clip)
+                optimizer.step()
+                if ema is not None:
+                    ema.update(self.model_)
+                running_loss += float(loss.item()) * xb.size(0)
+
+            scheduler.step()
+            # Initialize EMA cleanly after epoch 1 so random epoch-0 weights never pollute shadow
+            if self.ema_decay > 0.0 and ema is None and epoch >= 1:
+                ema = _EMAHelper(self.model_, decay=self.ema_decay)
+            ep_tr_loss = running_loss / len(tr_ds)
+            self.history_["train_loss"].append(ep_tr_loss)
+
+            if has_val:
+                # Evaluate EMA weights (starting epoch 3) or live weights
+                use_ema_eval = ema is not None and epoch >= 3
+                backup_sd = None
+                if use_ema_eval:
+                    backup_sd = {k: v.detach().clone() for k, v in self.model_.state_dict().items()}
+                    self.model_.load_state_dict(ema.shadow)
+
+                self.model_.eval()
+                val_logits_list: List[torch.Tensor] = []
+                with torch.no_grad():
+                    for (xb,) in va_loader:
+                        xb = xb.to(self.device, non_blocking=use_pin)
+                        val_logits_list.append(self.model_(xb))
+                val_logits = torch.cat(val_logits_list, dim=0)
+
+                if term_w_t is not None:
+                    v_loss = float(
+                        (
+                            F.binary_cross_entropy_with_logits(val_logits, Y_v_t, reduction="none")
+                            * term_w_t
+                        )
+                        .mean()
+                        .item()
+                    )
+                else:
+                    v_loss = float(F.binary_cross_entropy_with_logits(val_logits, Y_v_t).item())
+                self.history_["val_loss"].append(v_loss)
+
+                val_probs = torch.sigmoid(val_logits)
+                asp_scores: Dict[str, float] = {}
+                cached_cpu_state: Optional[Dict[str, torch.Tensor]] = None
+
+                for g, cols in eval_groups.items():
+                    fmax_g, _ = evaluators[g].score_tensor_or_array(val_probs[:, cols])
+                    asp_scores[g] = fmax_g
+                    self.history_["val_ia_fmax_by_aspect"][g].append(fmax_g)
+                    if fmax_g > self.best_aspect_scores_[g] + 1e-5:
+                        self.best_aspect_scores_[g] = fmax_g
+                        self.best_aspect_epochs_[g] = epoch
+                        if cached_cpu_state is None:
+                            cached_cpu_state = (
+                                ema.cpu_state_dict()
+                                if use_ema_eval and ema is not None
+                                else {
+                                    k: v.detach().cpu().clone()
+                                    for k, v in self.model_.state_dict().items()
+                                }
+                            )
+                        self.best_aspect_states_[g] = cached_cpu_state
+                        stale_counts[g] = 0
+                    else:
+                        stale_counts[g] += 1
+
+                if backup_sd is not None:
+                    self.model_.load_state_dict(backup_sd)
+                    del backup_sd
+
+                mean_ia = float(np.mean(list(asp_scores.values())))
+                self.history_["val_ia_fmax_mean"].append(mean_ia)
+
+                should_stop = all(v >= self.patience for v in stale_counts.values())
+                if verbose and (epoch == 1 or epoch % 5 == 0 or epoch == self.epochs or should_stop):
+                    asp_str = " ".join(f"{g}={asp_scores[g]:.4f}" for g in sorted(asp_scores))
+                    print(
+                        f"  [Ep {epoch:02d}/{self.epochs:02d}] tr={ep_tr_loss:.4f} va={v_loss:.4f} "
+                        f"| val_IA-Fmax={mean_ia:.4f} ({asp_str})"
+                    )
+                del val_logits, val_probs
+                if should_stop:
+                    break
+
+        if has_val:
+            del Y_v_t, evaluators
+        if self.device.startswith("cuda"):
+            torch.cuda.empty_cache()
+        return self
+
+    def _predict_single_state(self, X_dense: np.ndarray) -> np.ndarray:
+        assert self.model_ is not None
+        self.model_.eval()
+        use_pin = self.device.startswith("cuda")
+        ds = TensorDataset(torch.from_numpy(X_dense))
+        loader = DataLoader(ds, batch_size=self.batch_size * 2, shuffle=False, pin_memory=use_pin)
+        preds: List[np.ndarray] = []
+        with torch.no_grad():
+            for (xb,) in loader:
+                xb = xb.to(self.device, non_blocking=use_pin)
+                preds.append(torch.sigmoid(self.model_(xb)).cpu().numpy())
+        out = np.vstack(preds).astype(np.float32)
+        if not np.all(np.isfinite(out)):
+            raise RuntimeError("Non-finite predictions in PLMResidualMLP.")
+        return out
+
+    def predict_proba(
+        self,
+        X: Union[np.ndarray, Sequence[np.ndarray], Dict[str, np.ndarray]],
+    ) -> np.ndarray:
+        if self.model_ is None:
+            raise RuntimeError("PLMResidualMLP must be fitted before predict_proba.")
+        X_dense = concat_normalized_streams(X)
+        if not self.best_aspect_states_:
+            return self._predict_single_state(X_dense)
+
+        epoch_to_groups: Dict[int, List[str]] = {}
+        for g, ep in self.best_aspect_epochs_.items():
+            epoch_to_groups.setdefault(ep, []).append(g)
+
+        out: Optional[np.ndarray] = None
+        for ep, groups in epoch_to_groups.items():
+            state = self.best_aspect_states_[groups[0]]
+            self.model_.load_state_dict({k: v.to(self.device) for k, v in state.items()})
+            p_ep = self._predict_single_state(X_dense)
+            if out is None:
+                out = p_ep.copy()
+            if self.aspect_indices_ is not None:
+                for g in groups:
+                    cols = self.aspect_indices_[g]
+                    out[:, cols] = p_ep[:, cols]
+            else:
+                out = p_ep
+        assert out is not None
+        return out
+
+
+# ==============================================================================
+# 3. PLMLabelGraphMLP (GO-DAG Hierarchy-Aware Label-Refinement MLP)
+# ==============================================================================
+
+
+def build_normalized_go_adjacency(
+    selected_terms: List[str],
+    obo_graph: GOGraph,
+) -> np.ndarray:
+    """
+    Build a row-normalized bidirectional adjacency matrix `(K, K)` over `selected_terms`
+    encoding direct + transitive parent-child GO DAG relationships (without self-loops)
+    for differentiable logit-space label graph refinement.
+    """
+    anc_map, _ = build_selected_ancestors(selected_terms, obo_graph)
+    k = len(selected_terms)
+    adj = np.zeros((k, k), dtype=np.float32)
+    for child_idx, anc_indices in anc_map.items():
+        for anc_idx in anc_indices:
+            adj[child_idx, anc_idx] = 1.0
+            adj[anc_idx, child_idx] = 1.0
+    deg = adj.sum(axis=1, keepdims=True)
+    deg = np.maximum(deg, 1.0)
+    return (adj / deg).astype(np.float32)
+
+
+class _LabelGraphMLPNet(nn.Module):
+    """
+    Backbone MLP + GO-DAG gated residual message passing in logit space:
+        z_refined = z_0 + sigmoid(gate) * (z_0 @ A_go^T) + low_rank_cooc(z_0)
+    Allows child/parent GO predictions to mutually calibrate before True-Path propagation.
+    """
+
+    def __init__(
+        self,
+        input_dim: int,
+        output_dim: int,
+        go_adj: np.ndarray,
+        hidden_dim: int = 1024,
+        num_blocks: int = 2,
+        dropout: float = 0.30,
+        input_dropout: float = 0.15,
+        noise_std: float = 0.04,
+        cooc_rank: int = 128,
+        aspect_indices: Optional[Dict[str, List[int]]] = None,
+    ) -> None:
+        super().__init__()
+        self.noise_std = float(noise_std)
+        self.in_norm = nn.LayerNorm(input_dim)
+        self.in_drop = nn.Dropout(input_dropout) if input_dropout > 0 else nn.Identity()
+        self.in_proj = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        self.blocks = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(hidden_dim),
+                    nn.Linear(hidden_dim, hidden_dim),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(hidden_dim, hidden_dim),
+                    nn.Dropout(dropout),
+                )
+                for _ in range(num_blocks)
+            ]
+        )
+        self.base_head = _AspectMultiHead(
+            hidden_dim=hidden_dim,
+            output_dim=output_dim,
+            head_dim=512,
+            head_dropout=0.25,
+            aspect_indices=aspect_indices,
+        )
+        self.register_buffer("go_adj_t", torch.from_numpy(go_adj.T.copy()))
+        # Per-term learnable gate initialized very small so prior-initialized logits start clean
+        self.dag_gate = nn.Parameter(torch.full((1, output_dim), -3.5))
+        self.cooc_down = nn.Linear(output_dim, cooc_rank, bias=False)
+        self.cooc_up = nn.Linear(cooc_rank, output_dim, bias=False)
+        self.cooc_scale = nn.Parameter(torch.tensor(0.05))
+
+    def init_prior_bias(self, y_prior: np.ndarray) -> None:
+        self.base_head.init_prior_bias(y_prior)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.in_norm(x)
+        if self.training and self.noise_std > 0.0:
+            h = h + torch.randn_like(h) * self.noise_std
+        h = self.in_proj(self.in_drop(h))
+        for blk in self.blocks:
+            h = h + blk(h)
+        z0 = self.base_head(h)
+        dag_msg = z0 @ self.go_adj_t
+        cooc_msg = self.cooc_up(F.gelu(self.cooc_down(z0)))
+        return z0 + torch.sigmoid(self.dag_gate) * dag_msg + self.cooc_scale * cooc_msg
+
+
+class PLMLabelGraphMLP(PLMResidualMLP):
+    """
+    GO-DAG Hierarchy-Aware Label-Refinement MLP on PLM embeddings.
+    Combines GELU residual backbone, GO-DAG adjacency message passing, low-rank
+    label co-occurrence refinement, and optional IA-weighted BCE loss.
+    """
+
+    def __init__(
+        self,
+        go_adj: np.ndarray,
+        hidden_dim: int = 1024,
+        num_blocks: int = 2,
+        dropout: float = 0.30,
+        input_dropout: float = 0.15,
+        cooc_rank: int = 128,
+        lr: float = 1.0e-3,
+        weight_decay: float = 1.0e-2,
+        batch_size: int = 256,
+        epochs: int = 26,
+        warmup_epochs: int = 1,
+        patience: int = 6,
+        noise_std: float = 0.04,
+        mixup_alpha: float = 0.2,
+        mixup_prob: float = 0.25,
+        ema_decay: float = 0.98,
+        loss_type: str = "ia_bce",
+        ia_beta: float = 1.0,
+        grad_clip: float = 1.0,
+        seed: int = 42,
+        device: Optional[str] = None,
+    ) -> None:
+        super().__init__(
+            hidden_dim=hidden_dim,
+            num_blocks=num_blocks,
+            dropout=dropout,
+            input_dropout=input_dropout,
+            lr=lr,
+            weight_decay=weight_decay,
+            batch_size=batch_size,
+            epochs=epochs,
+            warmup_epochs=warmup_epochs,
+            patience=patience,
+            noise_std=noise_std,
+            mixup_alpha=mixup_alpha,
+            mixup_prob=mixup_prob,
+            ema_decay=ema_decay,
+            loss_type=loss_type,
+            ia_beta=ia_beta,
+            grad_clip=grad_clip,
+            seed=seed,
+            device=device,
+        )
+        self.go_adj = np.asarray(go_adj, dtype=np.float32)
+        self.cooc_rank = int(cooc_rank)
+
+    def _build_network(
+        self,
+        input_dim: int,
+        output_dim: int,
+        aspect_indices: Optional[Dict[str, List[int]]],
+    ) -> nn.Module:
+        return _LabelGraphMLPNet(
+            input_dim=input_dim,
+            output_dim=output_dim,
+            go_adj=self.go_adj,
+            hidden_dim=self.hidden_dim,
+            num_blocks=self.num_blocks,
+            dropout=self.dropout,
+            input_dropout=self.input_dropout,
+            noise_std=self.noise_std,
+            cooc_rank=self.cooc_rank,
+            aspect_indices=aspect_indices,
+        )
+
+
 # ==============================================================================
 # 4. PLMCosineKNN (GPU-Accelerated Exact Multi-PLM Cosine k-NN with OOF Tuning)
 # ==============================================================================

@@ -81,6 +81,9 @@ from .embeddings import (
 
 from .plm_models import (
     PLMCosineKNN,
+    PLMLabelGraphMLP,
+    PLMResidualMLP,
+    build_normalized_go_adjacency,
     concat_normalized_streams,
     normalize_embedding_streams,
 )
@@ -157,6 +160,9 @@ __all__ = [
     "slice_sequence_windows",
     "split_embeddings_by_holdout",
     "PLMCosineKNN",
+    "PLMLabelGraphMLP",
+    "PLMResidualMLP",
+    "build_normalized_go_adjacency",
     "concat_normalized_streams",
     "normalize_embedding_streams",
 ]
