@@ -643,6 +643,454 @@ class PLMResidualMLP:
 
 
 # ==============================================================================
+# 2. PLMMultiModalFusionNet (Gated Multi-Modal Fusion with Modality Dropout)
+# ==============================================================================
+
+
+class _GatedMultiModalNet(nn.Module):
+    """
+    Separate projection tower per modality (e.g. ESM-2 mean, ESM-2 max, ProtT5 mean,
+    Enriched sequence+taxonomy features, Homology confidence summary) fused via
+    learned sample-adaptive sigmoid gates and residual fusion blocks.
+    """
+
+    def __init__(
+        self,
+        modality_dims: List[int],
+        output_dim: int,
+        tower_dim: int = 384,
+        fusion_dim: int = 1024,
+        num_blocks: int = 2,
+        dropout: float = 0.30,
+        modality_dropout: float = 0.15,
+        noise_std: float = 0.04,
+        head_dim: int = 512,
+        head_dropout: float = 0.25,
+        aspect_indices: Optional[Dict[str, List[int]]] = None,
+    ) -> None:
+        super().__init__()
+        self.modality_dims = [int(d) for d in modality_dims]
+        self.n_modalities = len(self.modality_dims)
+        self.tower_dim = int(tower_dim)
+        self.modality_dropout = float(modality_dropout)
+        self.noise_std = float(noise_std)
+
+        self.in_norms = nn.ModuleList([nn.LayerNorm(d) for d in self.modality_dims])
+        self.towers = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Dropout(0.10),
+                    nn.Linear(d, tower_dim),
+                    nn.LayerNorm(tower_dim),
+                    nn.SiLU(),
+                    nn.Dropout(dropout * 0.7),
+                )
+                for d in self.modality_dims
+            ]
+        )
+
+        cat_dim = tower_dim * self.n_modalities
+        # Per-sample, per-modality adaptive gating vector
+        self.gate_net = nn.Sequential(
+            nn.LayerNorm(cat_dim),
+            nn.Linear(cat_dim, self.n_modalities * tower_dim),
+            nn.Sigmoid(),
+        )
+        self.fusion_proj = nn.Sequential(
+            nn.Linear(cat_dim, fusion_dim),
+            nn.LayerNorm(fusion_dim),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+        )
+        self.blocks = nn.ModuleList(
+            [_PreNormResBlock(fusion_dim, expansion=1.5, dropout=dropout) for _ in range(num_blocks)]
+        )
+        self.head = _AspectMultiHead(
+            hidden_dim=fusion_dim,
+            output_dim=output_dim,
+            head_dim=head_dim,
+            head_dropout=head_dropout,
+            aspect_indices=aspect_indices,
+        )
+
+    def init_prior_bias(self, y_prior: np.ndarray) -> None:
+        self.head.init_prior_bias(y_prior)
+
+    def forward(self, x_concat: torch.Tensor) -> torch.Tensor:
+        chunks = torch.split(x_concat, self.modality_dims, dim=1)
+        h_list = []
+        for norm, tower, c in zip(self.in_norms, self.towers, chunks):
+            cn = norm(c)
+            if self.training and self.noise_std > 0.0:
+                cn = cn + torch.randn_like(cn) * self.noise_std
+            h_list.append(tower(cn))
+
+        # Modality dropout on auxiliary (non-primary) modalities during training so
+        # the fusion model remains robust when sequence/homology cues are weak
+        if self.training and self.modality_dropout > 0.0 and self.n_modalities > 1:
+            bsz = x_concat.size(0)
+            for m_idx in range(1, self.n_modalities):
+                keep = (
+                    torch.rand((bsz, 1), device=x_concat.device) >= self.modality_dropout
+                ).float()
+                h_list[m_idx] = h_list[m_idx] * (keep / max(1.0 - self.modality_dropout, 0.2))
+
+        h_cat = torch.cat(h_list, dim=1)
+        gates = self.gate_net(h_cat)
+        h_gated = h_cat * (2.0 * gates)  # centered around 1.0 at init
+        h = self.fusion_proj(h_gated)
+        for blk in self.blocks:
+            h = blk(h)
+        return self.head(h)
+
+
+class PLMMultiModalFusionNet(PLMResidualMLP):
+    """
+    Gated Multi-Modal Fusion Network combining multiple PLM streams + enriched
+    biological sequence/taxonomy features (+ optional leak-free homology summary).
+    """
+
+    def __init__(
+        self,
+        modality_dims: Sequence[int],
+        tower_dim: int = 384,
+        fusion_dim: int = 1024,
+        num_blocks: int = 2,
+        dropout: float = 0.30,
+        modality_dropout: float = 0.15,
+        head_dim: int = 512,
+        head_dropout: float = 0.25,
+        lr: float = 1.0e-3,
+        weight_decay: float = 1.0e-2,
+        batch_size: int = 256,
+        epochs: int = 26,
+        warmup_epochs: int = 1,
+        patience: int = 6,
+        noise_std: float = 0.04,
+        mixup_alpha: float = 0.2,
+        mixup_prob: float = 0.25,
+        ema_decay: float = 0.98,
+        loss_type: str = "bce",
+        ia_beta: float = 1.0,
+        grad_clip: float = 1.0,
+        seed: int = 42,
+        device: Optional[str] = None,
+    ) -> None:
+        super().__init__(
+            hidden_dim=fusion_dim,
+            num_blocks=num_blocks,
+            dropout=dropout,
+            input_dropout=0.0,
+            head_dim=head_dim,
+            head_dropout=head_dropout,
+            lr=lr,
+            weight_decay=weight_decay,
+            batch_size=batch_size,
+            epochs=epochs,
+            warmup_epochs=warmup_epochs,
+            patience=patience,
+            noise_std=noise_std,
+            mixup_alpha=mixup_alpha,
+            mixup_prob=mixup_prob,
+            ema_decay=ema_decay,
+            loss_type=loss_type,
+            ia_beta=ia_beta,
+            grad_clip=grad_clip,
+            seed=seed,
+            device=device,
+        )
+        self.modality_dims = [int(d) for d in modality_dims]
+        self.tower_dim = int(tower_dim)
+        self.modality_dropout = float(modality_dropout)
+
+    def _build_network(
+        self,
+        input_dim: int,
+        output_dim: int,
+        aspect_indices: Optional[Dict[str, List[int]]],
+    ) -> nn.Module:
+        if sum(self.modality_dims) != input_dim:
+            raise ValueError(
+                f"sum(modality_dims)={sum(self.modality_dims)} != input_dim={input_dim}."
+            )
+        return _GatedMultiModalNet(
+            modality_dims=self.modality_dims,
+            output_dim=output_dim,
+            tower_dim=self.tower_dim,
+            fusion_dim=self.hidden_dim,
+            num_blocks=self.num_blocks,
+            dropout=self.dropout,
+            modality_dropout=self.modality_dropout,
+            noise_std=self.noise_std,
+            head_dim=self.head_dim,
+            head_dropout=self.head_dropout,
+            aspect_indices=aspect_indices,
+        )
+
+    @staticmethod
+    def pack_modalities(modalities: Sequence[np.ndarray]) -> Tuple[np.ndarray, List[int]]:
+        """
+        Pack already-prepared modality feature blocks (PLM streams should be L2-normalized,
+        tabular/sequence blocks already standardized inside the CV fold) into one matrix.
+        """
+        blocks = [np.asarray(m, dtype=np.float32) for m in modalities]
+        dims = [int(b.shape[1]) for b in blocks]
+        packed = np.hstack(blocks).astype(np.float32)
+        if not np.all(np.isfinite(packed)):
+            packed = np.nan_to_num(packed, nan=0.0, posinf=0.0, neginf=0.0)
+        return packed, dims
+
+    def fit(
+        self,
+        X_train: np.ndarray,
+        Y_train: np.ndarray,
+        X_val: Optional[np.ndarray] = None,
+        Y_val: Optional[np.ndarray] = None,
+        aspect_indices: Optional[Dict[str, List[int]]] = None,
+        ia_weights: Optional[np.ndarray] = None,
+        verbose: bool = True,
+    ) -> "PLMMultiModalFusionNet":
+        # Preserve pre-scaled modality blocks without re-L2-normalizing the whole concat
+        X_tr = np.asarray(X_train, dtype=np.float32)
+        X_v = np.asarray(X_val, dtype=np.float32) if X_val is not None else None
+        return self._fit_prepacked(X_tr, Y_train, X_v, Y_val, aspect_indices, ia_weights, verbose)
+
+    def _fit_prepacked(
+        self,
+        X_tr: np.ndarray,
+        Y_train: np.ndarray,
+        X_v: Optional[np.ndarray],
+        Y_val: Optional[np.ndarray],
+        aspect_indices: Optional[Dict[str, List[int]]],
+        ia_weights: Optional[np.ndarray],
+        verbose: bool,
+    ) -> "PLMMultiModalFusionNet":
+        torch.manual_seed(self.seed)
+        np.random.seed(self.seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(self.seed)
+
+        Y_tr = np.asarray(Y_train, dtype=np.float32)
+        input_dim = X_tr.shape[1]
+        output_dim = Y_tr.shape[1]
+        self.aspect_indices_ = (
+            {k: [int(c) for c in v] for k, v in aspect_indices.items()}
+            if aspect_indices is not None
+            else None
+        )
+
+        self.model_ = self._build_network(input_dim, output_dim, self.aspect_indices_).to(self.device)
+        if hasattr(self.model_, "init_prior_bias"):
+            self.model_.init_prior_bias(Y_tr.mean(axis=0))
+        ema: Optional[_EMAHelper] = None
+
+        term_w_np = _build_term_loss_weights(
+            output_dim, self.loss_type, ia_weights, self.aspect_indices_, self.ia_beta
+        )
+        term_w_t = (
+            torch.from_numpy(term_w_np).to(self.device).unsqueeze(0)
+            if term_w_np is not None
+            else None
+        )
+
+        use_pin = self.device.startswith("cuda")
+        tr_ds = TensorDataset(torch.from_numpy(X_tr), torch.from_numpy(Y_tr))
+        tr_loader = DataLoader(
+            tr_ds, batch_size=self.batch_size, shuffle=True, pin_memory=use_pin, drop_last=False
+        )
+        optimizer = torch.optim.AdamW(
+            self.model_.parameters(), lr=self.lr, weight_decay=self.weight_decay
+        )
+
+        def _lr_lambda(ep_idx: int) -> float:
+            if ep_idx < self.warmup_epochs:
+                return float(ep_idx + 1) / float(max(self.warmup_epochs, 1))
+            prog = float(ep_idx - self.warmup_epochs) / float(
+                max(self.epochs - self.warmup_epochs, 1)
+            )
+            return 0.02 + 0.98 * 0.5 * (1.0 + float(np.cos(np.pi * min(prog, 1.0))))
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
+
+        has_val = X_v is not None and Y_val is not None
+        evaluators: Dict[str, _GPUAspectEvaluator] = {}
+        eval_groups: Dict[str, List[int]] = {}
+        stale_counts: Dict[str, int] = {}
+
+        if has_val:
+            assert X_v is not None and Y_val is not None
+            Y_v = np.asarray(Y_val, dtype=np.float32)
+            va_ds = TensorDataset(torch.from_numpy(X_v))
+            va_loader = DataLoader(
+                va_ds, batch_size=self.batch_size * 2, shuffle=False, pin_memory=use_pin
+            )
+            Y_v_t = torch.from_numpy(Y_v).to(self.device)
+            eval_ia_np = (
+                np.maximum(np.asarray(ia_weights, dtype=np.float32).ravel(), 1e-6)
+                if ia_weights is not None
+                else np.ones(output_dim, dtype=np.float32)
+            )
+            eval_groups = (
+                self.aspect_indices_
+                if self.aspect_indices_ is not None
+                else {"ALL": list(range(output_dim))}
+            )
+            for g, cols in eval_groups.items():
+                evaluators[g] = _GPUAspectEvaluator(
+                    Y_v[:, cols], eval_ia_np[cols], device=self.device
+                )
+            self.best_aspect_states_ = {}
+            self.best_aspect_epochs_ = {g: 0 for g in eval_groups}
+            self.best_aspect_scores_ = {g: -1.0 for g in eval_groups}
+            stale_counts = {g: 0 for g in eval_groups}
+
+        self.history_ = {
+            "train_loss": [],
+            "val_loss": [],
+            "val_ia_fmax_mean": [],
+            "val_ia_fmax_by_aspect": {g: [] for g in eval_groups},
+        }
+        rng = np.random.default_rng(self.seed + 2000)
+
+        for epoch in range(1, self.epochs + 1):
+            self.model_.train()
+            running_loss = 0.0
+            for xb, yb in tr_loader:
+                xb = xb.to(self.device, non_blocking=use_pin)
+                yb = yb.to(self.device, non_blocking=use_pin)
+                if self.mixup_alpha > 0.0 and self.mixup_prob > 0.0 and rng.random() < self.mixup_prob:
+                    lam = float(rng.beta(self.mixup_alpha, self.mixup_alpha))
+                    perm = torch.randperm(xb.size(0), device=xb.device)
+                    xb = lam * xb + (1.0 - lam) * xb[perm]
+                    yb = lam * yb + (1.0 - lam) * yb[perm]
+
+                optimizer.zero_grad(set_to_none=True)
+                logits = self.model_(xb)
+                if term_w_t is not None:
+                    loss = (
+                        F.binary_cross_entropy_with_logits(logits, yb, reduction="none") * term_w_t
+                    ).mean()
+                else:
+                    loss = F.binary_cross_entropy_with_logits(logits, yb)
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"Non-finite training loss at epoch {epoch}.")
+                loss.backward()
+                if self.grad_clip > 0.0:
+                    nn.utils.clip_grad_norm_(self.model_.parameters(), self.grad_clip)
+                optimizer.step()
+                if ema is not None:
+                    ema.update(self.model_)
+                running_loss += float(loss.item()) * xb.size(0)
+
+            scheduler.step()
+            if self.ema_decay > 0.0 and ema is None and epoch >= 1:
+                ema = _EMAHelper(self.model_, decay=self.ema_decay)
+            ep_tr_loss = running_loss / len(tr_ds)
+            self.history_["train_loss"].append(ep_tr_loss)
+
+            if has_val:
+                use_ema_eval = ema is not None and epoch >= 3
+                backup_sd = None
+                if use_ema_eval:
+                    backup_sd = {k: v.detach().clone() for k, v in self.model_.state_dict().items()}
+                    self.model_.load_state_dict(ema.shadow)
+
+                self.model_.eval()
+                val_logits_list: List[torch.Tensor] = []
+                with torch.no_grad():
+                    for (xb,) in va_loader:
+                        xb = xb.to(self.device, non_blocking=use_pin)
+                        val_logits_list.append(self.model_(xb))
+                val_logits = torch.cat(val_logits_list, dim=0)
+                if term_w_t is not None:
+                    v_loss = float(
+                        (
+                            F.binary_cross_entropy_with_logits(val_logits, Y_v_t, reduction="none")
+                            * term_w_t
+                        )
+                        .mean()
+                        .item()
+                    )
+                else:
+                    v_loss = float(F.binary_cross_entropy_with_logits(val_logits, Y_v_t).item())
+                self.history_["val_loss"].append(v_loss)
+                val_probs = torch.sigmoid(val_logits)
+
+                asp_scores: Dict[str, float] = {}
+                cached_cpu_state: Optional[Dict[str, torch.Tensor]] = None
+                for g, cols in eval_groups.items():
+                    fmax_g, _ = evaluators[g].score_tensor_or_array(val_probs[:, cols])
+                    asp_scores[g] = fmax_g
+                    self.history_["val_ia_fmax_by_aspect"][g].append(fmax_g)
+                    if fmax_g > self.best_aspect_scores_[g] + 1e-5:
+                        self.best_aspect_scores_[g] = fmax_g
+                        self.best_aspect_epochs_[g] = epoch
+                        if cached_cpu_state is None:
+                            cached_cpu_state = (
+                                ema.cpu_state_dict()
+                                if use_ema_eval and ema is not None
+                                else {
+                                    k: v.detach().cpu().clone()
+                                    for k, v in self.model_.state_dict().items()
+                                }
+                            )
+                        self.best_aspect_states_[g] = cached_cpu_state
+                        stale_counts[g] = 0
+                    else:
+                        stale_counts[g] += 1
+
+                if backup_sd is not None:
+                    self.model_.load_state_dict(backup_sd)
+                    del backup_sd
+
+                mean_ia = float(np.mean(list(asp_scores.values())))
+                self.history_["val_ia_fmax_mean"].append(mean_ia)
+                should_stop = all(v >= self.patience for v in stale_counts.values())
+                if verbose and (epoch == 1 or epoch % 5 == 0 or epoch == self.epochs or should_stop):
+                    asp_str = " ".join(f"{g}={asp_scores[g]:.4f}" for g in sorted(asp_scores))
+                    print(
+                        f"  [Ep {epoch:02d}/{self.epochs:02d}] tr={ep_tr_loss:.4f} va={v_loss:.4f} "
+                        f"| val_IA-Fmax={mean_ia:.4f} ({asp_str})"
+                    )
+                del val_logits, val_probs
+                if should_stop:
+                    break
+
+        if has_val:
+            del Y_v_t, evaluators
+        if self.device.startswith("cuda"):
+            torch.cuda.empty_cache()
+        return self
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        if self.model_ is None:
+            raise RuntimeError("PLMMultiModalFusionNet must be fitted before predict_proba.")
+        X_dense = np.asarray(X, dtype=np.float32)
+        if not self.best_aspect_states_:
+            return self._predict_single_state(X_dense)
+
+        epoch_to_groups: Dict[int, List[str]] = {}
+        for g, ep in self.best_aspect_epochs_.items():
+            epoch_to_groups.setdefault(ep, []).append(g)
+
+        out: Optional[np.ndarray] = None
+        for ep, groups in epoch_to_groups.items():
+            state = self.best_aspect_states_[groups[0]]
+            self.model_.load_state_dict({k: v.to(self.device) for k, v in state.items()})
+            p_ep = self._predict_single_state(X_dense)
+            if out is None:
+                out = p_ep.copy()
+            if self.aspect_indices_ is not None:
+                for g in groups:
+                    cols = self.aspect_indices_[g]
+                    out[:, cols] = p_ep[:, cols]
+            else:
+                out = p_ep
+        assert out is not None
+        return out
+
+
+# ==============================================================================
 # 3. PLMLabelGraphMLP (GO-DAG Hierarchy-Aware Label-Refinement MLP)
 # ==============================================================================
 

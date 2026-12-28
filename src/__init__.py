@@ -82,6 +82,7 @@ from .embeddings import (
 from .plm_models import (
     PLMCosineKNN,
     PLMLabelGraphMLP,
+    PLMMultiModalFusionNet,
     PLMResidualMLP,
     build_normalized_go_adjacency,
     concat_normalized_streams,
@@ -161,6 +162,7 @@ __all__ = [
     "split_embeddings_by_holdout",
     "PLMCosineKNN",
     "PLMLabelGraphMLP",
+    "PLMMultiModalFusionNet",
     "PLMResidualMLP",
     "build_normalized_go_adjacency",
     "concat_normalized_streams",
