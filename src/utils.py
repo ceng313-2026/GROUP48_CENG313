@@ -181,41 +181,125 @@ def compute_fmax(
     """
     if thresholds is None:
         thresholds = np.linspace(0.01, 0.95, 48)
+    thresholds_arr = np.asarray(thresholds, dtype=np.float64)
 
-    y_true_f = y_true.astype(np.float32)
+    y_true_f = np.asarray(y_true, dtype=np.float32)
+    y_prob_f = np.asarray(y_prob, dtype=np.float32)
+    n_proteins, n_terms = y_true_f.shape
+
     if weights is not None:
-        w = np.asarray(weights, dtype=np.float32).reshape(1, -1)
-        w = np.maximum(w, 1e-6)
+        w_1d = np.maximum(np.asarray(weights, dtype=np.float32).ravel(), 1e-6)
     else:
-        w = np.ones((1, y_true.shape[1]), dtype=np.float32)
+        w_1d = np.ones(n_terms, dtype=np.float32)
 
-    weighted_true = y_true_f * w
-    true_per_protein = weighted_true.sum(axis=1)
+    weighted_true = y_true_f * w_1d[None, :]
+    true_per_protein = weighted_true.sum(axis=1, dtype=np.float64)
     valid_rc_mask = true_per_protein > 0
+    n_valid_rc = int(np.sum(valid_rc_mask))
 
-    f_scores: List[float] = []
-    precisions: List[float] = []
-    recalls: List[float] = []
+    # Fast exact threshold sweep via histogram accumulation on nonzero probabilities
+    # when thresholds are sorted ascending (standard case).
+    is_sorted = bool(np.all(thresholds_arr[:-1] <= thresholds_arr[1:]))
+    if is_sorted and len(thresholds_arr) > 0:
+        t_min = float(thresholds_arr[0])
+        n_t = len(thresholds_arr)
+
+        # Accumulate into per-threshold bins using float64 to match per-threshold sums accurately
+        tp_bins = np.zeros((n_proteins, n_t), dtype=np.float64)
+        pred_bins = np.zeros((n_proteins, n_t), dtype=np.float64)
+
+        nz_rows, nz_cols = np.nonzero(y_prob_f >= t_min)
+        if len(nz_rows) > 0:
+            nz_probs = y_prob_f[nz_rows, nz_cols].astype(np.float64)
+            # Entry is active for all thresholds k <= max_k where thresholds[max_k] <= prob
+            max_k = np.searchsorted(thresholds_arr, nz_probs, side="right") - 1
+            active = max_k >= 0
+            if np.any(active):
+                r_act = nz_rows[active]
+                c_act = nz_cols[active]
+                k_act = max_k[active]
+                w_act = w_1d[c_act].astype(np.float64)
+                np.add.at(pred_bins, (r_act, k_act), w_act)
+                wt_act = weighted_true[r_act, c_act].astype(np.float64)
+                tp_mask = wt_act > 0
+                if np.any(tp_mask):
+                    np.add.at(tp_bins, (r_act[tp_mask], k_act[tp_mask]), wt_act[tp_mask])
+
+        # Reverse cumulative sum along thresholds gives exact sum for (y_prob >= t_k)
+        pred_cum = np.cumsum(pred_bins[:, ::-1], axis=1)[:, ::-1]
+        tp_cum = np.cumsum(tp_bins[:, ::-1], axis=1)[:, ::-1]
+
+        f_scores: List[float] = []
+        precisions: List[float] = []
+        recalls: List[float] = []
+
+        best_f = -1.0
+        best_t = 0.5
+        best_pr = 0.0
+        best_rc = 0.0
+
+        inv_true = np.zeros(n_proteins, dtype=np.float64)
+        inv_true[valid_rc_mask] = 1.0 / true_per_protein[valid_rc_mask]
+
+        for k, t in enumerate(thresholds_arr):
+            pred_k = pred_cum[:, k]
+            tp_k = tp_cum[:, k]
+            valid_pr = pred_k > 0
+            if np.any(valid_pr):
+                pr = float(np.mean(tp_k[valid_pr] / pred_k[valid_pr]))
+            else:
+                pr = 0.0
+
+            if n_valid_rc > 0:
+                rc = float(np.mean(tp_k[valid_rc_mask] * inv_true[valid_rc_mask]))
+            else:
+                rc = 0.0
+
+            f = (2.0 * pr * rc) / (pr + rc) if (pr + rc) > 0 else 0.0
+            f_scores.append(f)
+            precisions.append(pr)
+            recalls.append(rc)
+
+            if f > best_f:
+                best_f = f
+                best_t = float(t)
+                best_pr = pr
+                best_rc = rc
+
+        return {
+            "fmax": float(best_f),
+            "best_threshold": best_t,
+            "precision": best_pr,
+            "recall": best_rc,
+            "thresholds": thresholds_arr,
+            "f_scores": np.array(f_scores),
+            "precisions": np.array(precisions),
+            "recalls": np.array(recalls),
+        }
+
+    # Fallback for arbitrary unsorted threshold arrays
+    w = w_1d.reshape(1, -1)
+    f_scores = []
+    precisions = []
+    recalls = []
 
     best_f = -1.0
     best_t = 0.5
     best_pr = 0.0
     best_rc = 0.0
 
-    for t in thresholds:
-        pred_bin = (y_prob >= t).astype(np.float32)
+    for t in thresholds_arr:
+        pred_bin = (y_prob_f >= t).astype(np.float32)
         weighted_pred = pred_bin * w
         tp_per_protein = (pred_bin * weighted_true).sum(axis=1)
         pred_per_protein = weighted_pred.sum(axis=1)
 
-        # Precision averaged over proteins with at least one predicted term at threshold t
         valid_pr_mask = pred_per_protein > 0
         if np.any(valid_pr_mask):
             pr = float(np.mean(tp_per_protein[valid_pr_mask] / pred_per_protein[valid_pr_mask]))
         else:
             pr = 0.0
 
-        # Recall averaged over proteins with at least one ground-truth term
         if np.any(valid_rc_mask):
             rc = float(np.mean(tp_per_protein[valid_rc_mask] / true_per_protein[valid_rc_mask]))
         else:
@@ -237,7 +321,7 @@ def compute_fmax(
         "best_threshold": best_t,
         "precision": best_pr,
         "recall": best_rc,
-        "thresholds": thresholds,
+        "thresholds": thresholds_arr,
         "f_scores": np.array(f_scores),
         "precisions": np.array(precisions),
         "recalls": np.array(recalls),
@@ -303,3 +387,569 @@ def compute_ontology_fmax(
         df_res = pd.concat([df_res, pd.DataFrame([mean_row])], ignore_index=True)
 
     return df_res
+
+
+# ---------------------------------------------------------------------------
+# Assignment 2 Visualization Helpers (dpi=110, seaborn whitegrid, value labels)
+# ---------------------------------------------------------------------------
+
+_ASPECT_FULL_NAMES: Dict[str, str] = {
+    "P": "P (BPO)",
+    "C": "C (CCO)",
+    "F": "F (MFO)",
+    "MEAN": "MEAN",
+}
+
+
+def _short_model_label(name: str) -> str:
+    """Compact two-line display label for bar-chart axes."""
+    mapping = {
+        "Taxonomy Prior (EB)": "TaxPrior\n(EB)",
+        "Fast Ridge (Enriched 5-Fold)": "Fast Ridge\n(5-Fold)",
+        "Residual MLP (Enriched 5-Fold)": "Residual MLP\n(5-Fold)",
+        "DIAMOND (Phase 1+2 Prev)": "DIAMOND\n(Prev)",
+        "DIAMOND (Aspect-Tuned + TaxPrior)": "DIAMOND\n(Tuned)",
+        "Static Ensemble (power)": "Static\nEnsemble",
+        "Adaptive Ensemble (bucket_linear_cal)": "Adaptive\nEnsemble",
+    }
+    return mapping.get(name, name)
+
+
+def plot_go_dag_and_target_coverage(
+    terms_df: pd.DataFrame,
+    selected_terms: List[str],
+    term_to_aspect: Dict[str, str],
+    dag_stage_scores: Dict[str, Dict[str, float]],
+    top_300_terms: Optional[List[str]] = None,
+) -> plt.Figure:
+    """
+    Two-panel Assignment 2 summary plot:
+      Left:  Aspect-level annotation coverage (%) and term balance comparing
+             Assignment 1 Top-300 vs. Assignment 2 Aspect-Balanced Top-1500 (700/400/400).
+      Right: GO DAG True-Path propagation gain across aspects (P, C, F, MEAN IA-Fmax):
+             Train=Raw/Pred=Raw -> +Post-hoc DAG -> Train=Prop+DAG.
+    """
+    sns.set_theme(style="whitegrid")
+    fig, axes = plt.subplots(1, 2, figsize=(16.5, 5.6), dpi=110)
+
+    # --- Left Panel: Target Coverage (Top-300 vs Top-1500) ---
+    if top_300_terms is None:
+        top_300_terms = terms_df["term"].value_counts().head(300).index.tolist()
+    top_300_set = set(top_300_terms)
+    top_1500_set = set(selected_terms)
+
+    aspects = ["P", "C", "F", "ALL"]
+    labels_left = ["P (BPO)", "C (CCO)", "F (MFO)", "ALL\n(Total)"]
+    cov_300, cov_1500 = [], []
+    cnt_300, cnt_1500 = [], []
+
+    for asp in aspects:
+        sub = terms_df if asp == "ALL" else terms_df[terms_df["aspect"] == asp]
+        total_ann = max(len(sub), 1)
+        m300 = sub["term"].isin(top_300_set)
+        m1500 = sub["term"].isin(top_1500_set)
+        cov_300.append(float(m300.sum()) / total_ann * 100.0)
+        cov_1500.append(float(m1500.sum()) / total_ann * 100.0)
+        if asp == "ALL":
+            cnt_300.append(len(top_300_set))
+            cnt_1500.append(len(top_1500_set))
+        else:
+            cnt_300.append(int(sub.loc[m300, "term"].nunique()))
+            cnt_1500.append(sum(1 for t in selected_terms if term_to_aspect.get(t) == asp))
+
+    x = np.arange(len(aspects))
+    w = 0.36
+    b1 = axes[0].bar(x - w / 2, cov_300, width=w, label="Assignment 1: Top-300 (Global)", color="#7f8c8d", edgecolor="#2c3e50", linewidth=0.8)
+    b2 = axes[0].bar(x + w / 2, cov_1500, width=w, label="Assignment 2: Top-1500 (P=700, C=400, F=400)", color="#1f77b4", edgecolor="#0f3d5e", linewidth=0.8)
+
+    for rect, val, n_t in zip(b1, cov_300, cnt_300):
+        axes[0].text(
+            rect.get_x() + rect.get_width() / 2,
+            val + 1.2,
+            f"{val:.1f}%\n({n_t})",
+            ha="center",
+            va="bottom",
+            fontsize=8.5,
+            color="#34495e",
+        )
+    for rect, val, n_t in zip(b2, cov_1500, cnt_1500):
+        axes[0].text(
+            rect.get_x() + rect.get_width() / 2,
+            val + 1.2,
+            f"{val:.1f}%\n({n_t})",
+            ha="center",
+            va="bottom",
+            fontsize=8.5,
+            fontweight="bold",
+            color="#0f3d5e",
+        )
+
+    axes[0].set_xticks(x)
+    axes[0].set_xticklabels(labels_left, fontsize=10)
+    axes[0].set_ylim(0, max(cov_1500) + 30)
+    axes[0].set_yticks([0, 20, 40, 60, 80, 100])
+    axes[0].set_ylabel("Raw Training Annotation Coverage (%)", fontsize=10.5)
+    axes[0].set_title("Target Expansion: Top-300 vs. Aspect-Balanced Top-1500\n(Bar labels show % coverage and # GO terms)", fontsize=11.5, fontweight="bold")
+    axes[0].legend(loc="upper left", frameon=True, fontsize=9)
+
+    # --- Right Panel: GO DAG True-Path Propagation Gain ---
+    stage_names = list(dag_stage_scores.keys())
+    stage_colors = ["#e74c3c", "#f39c12", "#27ae60"]
+    groups = ["P", "C", "F", "MEAN"]
+    group_labels = [_ASPECT_FULL_NAMES[g] for g in groups]
+
+    x2 = np.arange(len(groups))
+    n_stages = len(stage_names)
+    w2 = 0.78 / max(n_stages, 1)
+
+    for s_idx, stage in enumerate(stage_names):
+        vals = [float(dag_stage_scores[stage].get(g, 0.0)) for g in groups]
+        offset = (s_idx - (n_stages - 1) / 2.0) * w2
+        bars = axes[1].bar(
+            x2 + offset,
+            vals,
+            width=w2 * 0.94,
+            label=stage,
+            color=stage_colors[s_idx % len(stage_colors)],
+            edgecolor="#222222",
+            linewidth=0.7,
+        )
+        for rect, v in zip(bars, vals):
+            axes[1].text(
+                rect.get_x() + rect.get_width() / 2,
+                v + 0.008,
+                f"{v:.4f}",
+                ha="center",
+                va="bottom",
+                fontsize=8.2,
+                fontweight="bold" if s_idx == n_stages - 1 else "normal",
+                rotation=0,
+            )
+
+    # Highlight net MEAN gain when >= 3 stages are provided
+    if n_stages >= 3:
+        m0 = float(dag_stage_scores[stage_names[0]].get("MEAN", 0.0))
+        m1 = float(dag_stage_scores[stage_names[1]].get("MEAN", 0.0))
+        m2 = float(dag_stage_scores[stage_names[-1]].get("MEAN", 0.0))
+        axes[1].annotate(
+            f"Post-hoc: +{m1 - m0:.4f}\nFull Prop: +{m2 - m0:.4f}",
+            xy=(3 + ((n_stages - 1) / 2.0) * w2, m2 + 0.032),
+            xytext=(2.48, 0.595),
+            fontsize=8.8,
+            fontweight="bold",
+            color="#1e8449",
+            bbox=dict(boxstyle="round,pad=0.35", facecolor="#eafaf1", edgecolor="#27ae60", lw=1.0),
+            arrowprops=dict(arrowstyle="->", color="#27ae60", lw=1.2),
+        )
+
+    axes[1].set_xticks(x2)
+    axes[1].set_xticklabels(group_labels, fontsize=10)
+    axes[1].set_ylim(0.0, 0.69)
+    axes[1].set_ylabel("IA-Weighted F_max (All Val, 16,481)", fontsize=10.5)
+    axes[1].set_title("GO DAG True-Path Propagation Gain (Top-1500 CAFA Protocol)", fontsize=11.5, fontweight="bold")
+    axes[1].legend(loc="upper left", frameon=True, fontsize=8.8)
+
+    plt.tight_layout()
+    return fig
+
+
+def plot_model_progression_by_aspect(
+    val_all_df: pd.DataFrame,
+    val_clean_df: Optional[pd.DataFrame] = None,
+    cafa_first_place: Optional[float] = 0.5243,
+) -> plt.Figure:
+    """
+    Grouped model-progression visualization across all Assignment 2 models:
+      Left:  Per-aspect (P, C, F) and MEAN IA-Fmax on All Val (16,481).
+      Right: MEAN IA-Fmax comparison between All Val (16,481) and Clean Val (16,115)
+             verifying minimal sequence-overlap inflation.
+    """
+    sns.set_theme(style="whitegrid")
+    n_panels = 2 if val_clean_df is not None else 1
+    if n_panels == 2:
+        fig, axes = plt.subplots(1, 2, figsize=(17.0, 6.2), dpi=110, gridspec_kw={"width_ratios": [1.55, 1.0]})
+        ax_left, ax_right = axes[0], axes[1]
+    else:
+        fig, ax_left = plt.subplots(1, 1, figsize=(12.5, 5.8), dpi=110)
+        ax_right = None
+
+    models = val_all_df["Model"].tolist()
+    short_labels = [_short_model_label(m) for m in models]
+    x = np.arange(len(models))
+    metrics = [
+        ("P_IA", "P (BPO)", "#5dade2"),
+        ("C_IA", "C (CCO)", "#58d68d"),
+        ("F_IA", "F (MFO)", "#f5b041"),
+        ("MEAN_IA_Fmax", "MEAN IA-Fmax", "#1b4f72"),
+    ]
+    w = 0.19
+
+    for m_idx, (col, lbl, color) in enumerate(metrics):
+        vals = val_all_df[col].to_numpy(dtype=float)
+        offset = (m_idx - 1.5) * w
+        is_mean = col == "MEAN_IA_Fmax"
+        bars = ax_left.bar(
+            x + offset,
+            vals,
+            width=w * 0.94,
+            label=lbl,
+            color=color,
+            edgecolor="#111111" if is_mean else "#444444",
+            linewidth=1.1 if is_mean else 0.6,
+        )
+        for rect, v in zip(bars, vals):
+            ax_left.text(
+                rect.get_x() + rect.get_width() / 2,
+                v + 0.008,
+                f"{v:.3f}",
+                ha="center",
+                va="bottom",
+                fontsize=7.3 if not is_mean else 7.8,
+                fontweight="bold" if is_mean else "normal",
+                rotation=90,
+            )
+
+    ax_left.set_xticks(x)
+    ax_left.set_xticklabels(short_labels, fontsize=9.2)
+    ax_left.set_ylim(0.0, 0.68)
+    ax_left.set_ylabel("IA-Weighted F_max", fontsize=10.5)
+    ax_left.set_title("Model Progression by GO Aspect (All Val, 16,481 Proteins)", fontsize=11.8, fontweight="bold")
+    ax_left.legend(loc="upper left", ncol=2, frameon=True, fontsize=9)
+
+    if ax_right is not None and val_clean_df is not None:
+        clean_lookup = val_clean_df.set_index("Model")["MEAN_IA_Fmax"].to_dict()
+        all_means = val_all_df["MEAN_IA_Fmax"].to_numpy(dtype=float)
+        clean_means = np.array([float(clean_lookup.get(m, np.nan)) for m in models], dtype=float)
+
+        y = np.arange(len(models))
+        h = 0.36
+        b_all = ax_right.barh(y + h / 2, all_means, height=h, label="All Val (16,481)", color="#1b4f72", edgecolor="#0d2c40", linewidth=0.7)
+        b_cln = ax_right.barh(y - h / 2, clean_means, height=h, label="Clean Val (16,115, 0 exact dup)", color="#48c9b0", edgecolor="#117864", linewidth=0.7)
+
+        for rect, v in zip(b_all, all_means):
+            ax_right.text(v + 0.004, rect.get_y() + rect.get_height() / 2, f"{v:.4f}", va="center", ha="left", fontsize=8.3, fontweight="bold", color="#1b4f72")
+        for rect, v in zip(b_cln, clean_means):
+            if np.isfinite(v):
+                ax_right.text(v + 0.004, rect.get_y() + rect.get_height() / 2, f"{v:.4f}", va="center", ha="left", fontsize=8.3, color="#117864")
+
+        if cafa_first_place is not None:
+            ax_right.axvline(cafa_first_place, color="#c0392b", linestyle="--", linewidth=1.3, label=f"CAFA 6 1st Place ({cafa_first_place:.4f})")
+
+        ax_right.set_yticks(y)
+        ax_right.set_yticklabels([s.replace("\n", " ") for s in short_labels], fontsize=9.2)
+        ax_right.set_xlim(0.20, 0.585)
+        ax_right.set_xlabel("MEAN IA-Weighted F_max", fontsize=10.5)
+        ax_right.set_title("Generalization Check: All Val vs. Clean Val", fontsize=11.8, fontweight="bold")
+        ax_right.legend(loc="lower right", frameon=True, fontsize=8.5)
+
+    plt.tight_layout()
+    return fig
+
+
+def plot_homology_bucket_comparison(
+    bucket_df: pd.DataFrame,
+    models_to_plot: Optional[List[str]] = None,
+) -> plt.Figure:
+    """
+    Homology-stratified IA-Fmax breakdown across sequence-identity regimes
+    (`no-hit`, `<35%`, `35-60%`, `60-85%`, `>=85%`) comparing DIAMOND (Tuned),
+    Residual MLP, and Adaptive Ensemble, paired with a bottom subplot showing
+    each bucket's protein share (%).
+    """
+    sns.set_theme(style="whitegrid")
+    bucket_order = ["no-hit", "<35%", "35-60%", "60-85%", ">=85%"]
+    present_buckets = [b for b in bucket_order if b in set(bucket_df["Bucket"])]
+
+    if models_to_plot is None:
+        preferred = ["DIAMOND (Aspect-Tuned)", "Residual MLP (5-Fold)", "Adaptive Ensemble"]
+        available = list(dict.fromkeys(bucket_df["Model"].tolist()))
+        models_to_plot = [m for m in preferred if m in available]
+        if not models_to_plot:
+            models_to_plot = available
+
+    palette = {
+        "DIAMOND (Aspect-Tuned)": "#e67e22",
+        "Residual MLP (5-Fold)": "#3498db",
+        "Static Ensemble": "#9b59b6",
+        "Adaptive Ensemble": "#1e8449",
+    }
+    fallback_colors = ["#e67e22", "#3498db", "#1e8449", "#9b59b6", "#c0392b"]
+
+    fig, (ax_top, ax_bot) = plt.subplots(
+        2,
+        1,
+        figsize=(14.0, 7.2),
+        dpi=110,
+        sharex=True,
+        gridspec_kw={"height_ratios": [3.1, 1.15], "hspace": 0.12},
+    )
+
+    x = np.arange(len(present_buckets))
+    n_m = len(models_to_plot)
+    w = 0.78 / max(n_m, 1)
+
+    for m_idx, model in enumerate(models_to_plot):
+        sub = bucket_df[bucket_df["Model"] == model].set_index("Bucket")
+        vals = [float(sub.loc[b, "MEAN_IA_Fmax"]) if b in sub.index else np.nan for b in present_buckets]
+        offset = (m_idx - (n_m - 1) / 2.0) * w
+        color = palette.get(model, fallback_colors[m_idx % len(fallback_colors)])
+        is_ens = "Adaptive" in model
+        bars = ax_top.bar(
+            x + offset,
+            vals,
+            width=w * 0.94,
+            label=model,
+            color=color,
+            edgecolor="#111111" if is_ens else "#333333",
+            linewidth=1.1 if is_ens else 0.7,
+        )
+        for rect, v in zip(bars, vals):
+            if np.isfinite(v):
+                ax_top.text(
+                    rect.get_x() + rect.get_width() / 2,
+                    v + 0.007,
+                    f"{v:.4f}",
+                    ha="center",
+                    va="bottom",
+                    fontsize=8.3,
+                    fontweight="bold" if is_ens else "normal",
+                )
+
+    # Annotate the critical no-hit gain if both DIAMOND and Adaptive Ensemble are plotted
+    if "no-hit" in present_buckets and "DIAMOND (Aspect-Tuned)" in models_to_plot and "Adaptive Ensemble" in models_to_plot:
+        nh_sub = bucket_df[bucket_df["Bucket"] == "no-hit"].set_index("Model")
+        d_val = float(nh_sub.loc["DIAMOND (Aspect-Tuned)", "MEAN_IA_Fmax"])
+        a_val = float(nh_sub.loc["Adaptive Ensemble", "MEAN_IA_Fmax"])
+        gain = a_val - d_val
+        ens_idx = models_to_plot.index("Adaptive Ensemble")
+        ens_x = 0 + (ens_idx - (n_m - 1) / 2.0) * w
+        ax_top.annotate(
+            f"No-hit gain: +{gain:.4f}\n({d_val:.4f} → {a_val:.4f})",
+            xy=(ens_x, a_val + 0.025),
+            xytext=(0.42, min(0.56, a_val + 0.115)),
+            fontsize=9.2,
+            fontweight="bold",
+            color="#145a32",
+            bbox=dict(boxstyle="round,pad=0.35", facecolor="#eafaf1", edgecolor="#1e8449", lw=1.0),
+            arrowprops=dict(arrowstyle="->", color="#1e8449", lw=1.3),
+        )
+
+    ax_top.set_ylim(0.24, 0.58)
+    ax_top.set_ylabel("MEAN IA-Weighted F_max", fontsize=10.5)
+    ax_top.set_title("Homology-Stratified Performance: DIAMOND (Tuned) vs. Residual MLP vs. Adaptive Ensemble", fontsize=12, fontweight="bold")
+    ax_top.legend(loc="upper left", frameon=True, fontsize=9.5, ncol=min(n_m, 4))
+
+    # --- Bottom Panel: Bucket Protein Share (%) ---
+    meta = (
+        bucket_df[["Bucket", "Num_Proteins", "Share_Pct"]]
+        .drop_duplicates(subset=["Bucket"])
+        .set_index("Bucket")
+    )
+    shares = [float(meta.loc[b, "Share_Pct"]) for b in present_buckets]
+    counts = [int(meta.loc[b, "Num_Proteins"]) for b in present_buckets]
+
+    bars_bot = ax_bot.bar(x, shares, width=0.52, color="#5d6d7e", edgecolor="#2c3e50", linewidth=0.8, alpha=0.88)
+    for rect, sh, cnt in zip(bars_bot, shares, counts):
+        ax_bot.text(
+            rect.get_x() + rect.get_width() / 2,
+            sh + 1.0,
+            f"{sh:.2f}% (n={cnt:,})",
+            ha="center",
+            va="bottom",
+            fontsize=8.8,
+            fontweight="bold",
+            color="#2c3e50",
+        )
+
+    ax_bot.set_xticks(x)
+    ax_bot.set_xticklabels(present_buckets, fontsize=10.5, fontweight="bold")
+    ax_bot.set_xlabel("Max Sequence Identity to Training Set (DIAMOND Homology Regime)", fontsize=10.5)
+    ax_bot.set_ylabel("Val Share (%)", fontsize=10)
+    ax_bot.set_ylim(0, max(shares) + 9.5)
+
+    fig.subplots_adjust(left=0.065, right=0.985, top=0.925, bottom=0.09, hspace=0.12)
+    return fig
+
+
+def plot_threshold_fmax_curves(
+    y_true: np.ndarray,
+    model_prob_map: Dict[str, np.ndarray],
+    selected_terms: List[str],
+    term_to_aspect: Dict[str, str],
+    ia_map: Dict[str, float],
+    thresholds: Optional[np.ndarray] = None,
+) -> plt.Figure:
+    """
+    Plot IA-weighted F(t) curves across decision thresholds t in [0, 1] for each GO aspect
+    (P, C, F), marking each model's optimal (t*, F_max) operating point.
+    """
+    sns.set_theme(style="whitegrid")
+    if thresholds is None:
+        thresholds = np.linspace(0.01, 0.95, 48)
+
+    aspect_specs = [
+        ("P", "P — Biological Process (BPO, 700 terms)"),
+        ("C", "C — Cellular Component (CCO, 400 terms)"),
+        ("F", "F — Molecular Function (MFO, 400 terms)"),
+    ]
+    colors = ["#7f8c8d", "#9b59b6", "#2980b9", "#e67e22", "#1e8449", "#c0392b"]
+    linestyles = [":", "-.", "--", "-", "-", "-"]
+
+    fig, axes = plt.subplots(1, 3, figsize=(17.5, 5.2), dpi=110, sharey=False)
+
+    for ax, (asp, title) in zip(axes, aspect_specs):
+        idx = [i for i, t in enumerate(selected_terms) if term_to_aspect.get(t) == asp]
+        sub_true = y_true[:, idx]
+        w_ia = np.array([ia_map.get(selected_terms[i], 1.0) for i in idx], dtype=np.float32)
+
+        best_overall_f = -1.0
+        best_overall_t = 0.0
+
+        for m_idx, (model_name, probs) in enumerate(model_prob_map.items()):
+            res = compute_fmax(sub_true, probs[:, idx], weights=w_ia, thresholds=thresholds)
+            t_arr = res["thresholds"]
+            f_arr = res["f_scores"]
+            f_opt = float(res["fmax"])
+            t_opt = float(res["best_threshold"])
+
+            is_best_model = "Adaptive" in model_name or m_idx == len(model_prob_map) - 1
+            col = colors[m_idx % len(colors)]
+            ls = linestyles[m_idx % len(linestyles)]
+            lw = 2.6 if is_best_model else 1.8
+
+            ax.plot(
+                t_arr,
+                f_arr,
+                color=col,
+                linestyle=ls,
+                linewidth=lw,
+                label=f"{model_name} (t*={t_opt:.2f}, {f_opt:.4f})",
+            )
+            ax.scatter(
+                [t_opt],
+                [f_opt],
+                color=col,
+                edgecolor="white",
+                s=68 if is_best_model else 48,
+                zorder=5,
+                linewidth=1.1,
+            )
+
+            if f_opt > best_overall_f:
+                best_overall_f = f_opt
+                best_overall_t = t_opt
+
+        ax.axvline(best_overall_t, color="#1e8449", linestyle="--", alpha=0.45, linewidth=1.1)
+        ax.set_title(title, fontsize=11.2, fontweight="bold")
+        ax.set_xlabel("Decision Threshold (t)", fontsize=10)
+        ax.set_ylabel("IA-Weighted F1(t)", fontsize=10)
+        ax.set_xlim(0.0, 0.96)
+        ax.set_ylim(0.0, min(0.66, best_overall_f + 0.085))
+        ax.legend(loc="upper right", frameon=True, fontsize=8.1)
+
+    fig.suptitle("Decision Threshold Sweeps (IA-Weighted F(t) vs. t) Across GO Sub-Ontologies", fontsize=12.8, fontweight="bold", y=1.02)
+    plt.tight_layout()
+    return fig
+
+
+def plot_ablation_summary(
+    feature_ablation_df: pd.DataFrame,
+    loss_ablation_df: pd.DataFrame,
+    diamond_tuning_df: pd.DataFrame,
+) -> plt.Figure:
+    """
+    Three-panel ablation summary figure:
+      Panel A: Fold-0 Feature Representation Ablation (Dense 3000 TF-IDF vs. SVD-384).
+      Panel B: Fold-0 Loss Function Ablation (BCE vs. IA-BCE vs. IA-Norm).
+      Panel C: DIAMOND Aspect-Specific Tuning Gain (Global vs. Aspect-Tuned + TaxPrior).
+    """
+    sns.set_theme(style="whitegrid")
+    fig, axes = plt.subplots(1, 3, figsize=(17.8, 5.4), dpi=110)
+
+    # --- Panel A: Feature Representation Ablation (Fold-0 ResMLP) ---
+    ax0 = axes[0]
+    metrics_a = [("P_IA", "P"), ("C_IA", "C"), ("F_IA", "F"), ("MEAN_IA_Fmax", "MEAN")]
+    x_a = np.arange(len(metrics_a))
+    w_a = 0.36
+    feat_colors = ["#1f77b4", "#95a5a6"]
+    feat_labels = {
+        "tfidf_3000_dense": "Dense 3000 TF-IDF (3,302d)",
+        "tfidf_3000_svd384": "Truncated SVD-384 (686d)",
+    }
+
+    for r_idx, (_, row) in enumerate(feature_ablation_df.iterrows()):
+        vals = [float(row[c]) for c, _ in metrics_a]
+        lbl = feat_labels.get(str(row.get("kmer_mode", row.get("Model", ""))), str(row.get("Model", "")))
+        offset = (r_idx - 0.5) * w_a
+        bars = ax0.bar(x_a + offset, vals, width=w_a * 0.94, label=lbl, color=feat_colors[r_idx % len(feat_colors)], edgecolor="#2c3e50", linewidth=0.7)
+        for rect, v in zip(bars, vals):
+            ax0.text(rect.get_x() + rect.get_width() / 2, v + 0.008, f"{v:.4f}", ha="center", va="bottom", fontsize=8.0, fontweight="bold" if r_idx == 0 else "normal")
+
+    ax0.set_xticks(x_a)
+    ax0.set_xticklabels([lbl for _, lbl in metrics_a], fontsize=10)
+    ax0.set_ylim(0.0, 0.57)
+    ax0.set_ylabel("IA-Weighted F_max (Fold-0 OOF)", fontsize=10)
+    ax0.set_title("A. Feature Ablation: Dense TF-IDF vs. SVD-384", fontsize=11.2, fontweight="bold")
+    ax0.legend(loc="upper left", frameon=True, fontsize=8.5)
+
+    # --- Panel B: Loss Function Ablation (Fold-0 ResMLP) ---
+    ax1 = axes[1]
+    loss_names = loss_ablation_df["loss_label"].tolist() if "loss_label" in loss_ablation_df.columns else loss_ablation_df["Model"].tolist()
+    pretty_loss = {
+        "bce": "Standard\nBCE",
+        "ia_bce_beta1.0": "IA-BCE\n(β=1.0)",
+        "ia_bce_beta2.0": "IA-BCE\n(β=2.0)",
+        "ia_norm": "IA-Norm\nBCE",
+    }
+    x_b = np.arange(len(loss_names))
+    vals_b = loss_ablation_df["MEAN_IA_Fmax"].to_numpy(dtype=float)
+    best_b = int(np.argmax(vals_b))
+    bar_cols_b = ["#27ae60" if i == best_b else "#5dade2" for i in range(len(loss_names))]
+
+    bars_b = ax1.bar(x_b, vals_b, width=0.56, color=bar_cols_b, edgecolor="#222222", linewidth=0.8)
+    for i, (rect, v) in enumerate(zip(bars_b, vals_b)):
+        suffix = " ★" if i == best_b else ""
+        ax1.text(rect.get_x() + rect.get_width() / 2, v + 0.0007, f"{v:.4f}{suffix}", ha="center", va="bottom", fontsize=9.0, fontweight="bold" if i == best_b else "normal")
+
+    ax1.set_xticks(x_b)
+    ax1.set_xticklabels([pretty_loss.get(n, n) for n in loss_names], fontsize=9.5)
+    y_min_b = max(0.0, float(vals_b.min()) - 0.012)
+    y_max_b = float(vals_b.max()) + 0.007
+    ax1.set_ylim(y_min_b, y_max_b)
+    ax1.set_ylabel("MEAN IA-Weighted F_max (Fold-0 OOF)", fontsize=10)
+    ax1.set_title("B. Loss Function Ablation (Fold-0 ResMLP)", fontsize=11.2, fontweight="bold")
+
+    # --- Panel C: DIAMOND Aspect-Specific Tuning Gain (All Val) ---
+    ax2 = axes[2]
+    x_c = np.arange(len(metrics_a))
+    w_c = 0.36
+    dia_colors = ["#e67e22", "#1e8449"]
+    for r_idx, (_, row) in enumerate(diamond_tuning_df.iterrows()):
+        vals = [float(row[c]) for c, _ in metrics_a]
+        offset = (r_idx - 0.5) * w_c
+        bars = ax2.bar(x_c + offset, vals, width=w_c * 0.94, label=str(row["Model"]), color=dia_colors[r_idx % len(dia_colors)], edgecolor="#222222", linewidth=0.7)
+        for rect, v in zip(bars, vals):
+            ax2.text(rect.get_x() + rect.get_width() / 2, v + 0.008, f"{v:.4f}", ha="center", va="bottom", fontsize=8.0, fontweight="bold" if r_idx == 1 else "normal")
+
+    if len(diamond_tuning_df) >= 2:
+        delta_d = float(diamond_tuning_df.iloc[1]["MEAN_IA_Fmax"]) - float(diamond_tuning_df.iloc[0]["MEAN_IA_Fmax"])
+        ax2.annotate(
+            f"Δ MEAN: +{delta_d:.4f}",
+            xy=(3 + w_c / 2, float(diamond_tuning_df.iloc[1]["MEAN_IA_Fmax"]) + 0.03),
+            xytext=(2.15, 0.60),
+            fontsize=9.0,
+            fontweight="bold",
+            color="#1e8449",
+            bbox=dict(boxstyle="round,pad=0.3", facecolor="#eafaf1", edgecolor="#1e8449", lw=0.9),
+            arrowprops=dict(arrowstyle="->", color="#1e8449", lw=1.2),
+        )
+
+    ax2.set_xticks(x_c)
+    ax2.set_xticklabels(["P\n(α=125,k=15)", "C\n(α=300,k=35)", "F\n(α=250,k=50)", "MEAN"], fontsize=9.2)
+    ax2.set_ylim(0.0, 0.66)
+    ax2.set_ylabel("IA-Weighted F_max (All Val, 16,481)", fontsize=10)
+    ax2.set_title("C. DIAMOND Aspect-Specific Tuning Gain", fontsize=11.2, fontweight="bold")
+    ax2.legend(loc="upper left", frameon=True, fontsize=8.3)
+
+    plt.tight_layout()
+    return fig
