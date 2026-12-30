@@ -4,5 +4,11 @@ scipy>=1.10.0
 scikit-learn>=1.3.0
 matplotlib>=3.7.0
 seaborn>=0.12.0
-# torch
+networkx>=3.0
+tqdm>=4.66.0
+transformers>=4.40.0
+safetensors>=0.4.0
+sentencepiece>=0.2.0
+accelerate>=0.30.0
+# torch (install the CUDA/ROCm/CPU wheel matching your hardware from https://pytorch.org/get-started/locally/)
 jupyter>=1.0.0
