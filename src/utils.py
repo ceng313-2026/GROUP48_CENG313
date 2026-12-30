@@ -406,11 +406,22 @@ def _short_model_label(name: str) -> str:
     mapping = {
         "Taxonomy Prior (EB)": "TaxPrior\n(EB)",
         "Fast Ridge (Enriched 5-Fold)": "Fast Ridge\n(5-Fold)",
-        "Residual MLP (Enriched 5-Fold)": "Residual MLP\n(5-Fold)",
-        "DIAMOND (Phase 1+2 Prev)": "DIAMOND\n(Prev)",
+        "Residual MLP (Enriched 5-Fold)": "Residual MLP\n(No PLM)",
+        "Residual MLP (Phase-3, No PLM)": "Residual MLP\n(No PLM)",
+        "DIAMOND (Phase 1+2 Prev)": "DIAMOND\n(Global)",
         "DIAMOND (Aspect-Tuned + TaxPrior)": "DIAMOND\n(Tuned)",
-        "Static Ensemble (power)": "Static\nEnsemble",
-        "Adaptive Ensemble (bucket_linear_cal)": "Adaptive\nEnsemble",
+        "Static Ensemble (power)": "Phase-3\nStatic",
+        "Adaptive Ensemble (bucket_linear_cal)": "Phase-3\nAdaptive",
+        "Phase-3 Adaptive Ensemble": "Phase-3\nAdaptive",
+        "Phase-3 Adaptive Ensemble (Baseline)": "Phase-3\nAdaptive",
+        "PLM Ridge (5-Fold)": "PLM\nRidge",
+        "PLM Cosine k-NN (Aspect-Tuned)": "PLM\nk-NN",
+        "PLM Label-Graph MLP (5-Fold, IA-BCE)": "PLM\nDAG-MLP",
+        "PLM Residual MLP (5-Fold)": "PLM\nResMLP",
+        "PLM MultiModal FusionNet (5-Fold)": "PLM\nFusionNet",
+        "PLM-Only Ensemble (4 PLM Models)": "PLM-Only\nEnsemble",
+        "Full Static Ensemble (power)": "Full Static\nEnsemble",
+        "Full Adaptive Ensemble (bucket_power_cal)": "Full Adaptive\nEnsemble",
     }
     return mapping.get(name, name)
 
@@ -565,12 +576,15 @@ def plot_model_progression_by_aspect(
              verifying minimal sequence-overlap inflation.
     """
     sns.set_theme(style="whitegrid")
+    n_models = len(val_all_df)
     n_panels = 2 if val_clean_df is not None else 1
     if n_panels == 2:
-        fig, axes = plt.subplots(1, 2, figsize=(17.0, 6.2), dpi=110, gridspec_kw={"width_ratios": [1.55, 1.0]})
+        fig_w = 18.2 if n_models > 8 else 17.0
+        fig_h = 6.6 if n_models > 8 else 6.2
+        fig, axes = plt.subplots(1, 2, figsize=(fig_w, fig_h), dpi=110, gridspec_kw={"width_ratios": [1.62, 1.0]})
         ax_left, ax_right = axes[0], axes[1]
     else:
-        fig, ax_left = plt.subplots(1, 1, figsize=(12.5, 5.8), dpi=110)
+        fig, ax_left = plt.subplots(1, 1, figsize=(13.5 if n_models > 8 else 12.5, 5.8), dpi=110)
         ax_right = None
 
     models = val_all_df["Model"].tolist()
@@ -582,10 +596,13 @@ def plot_model_progression_by_aspect(
         ("F_IA", "F (MFO)", "#f5b041"),
         ("MEAN_IA_Fmax", "MEAN IA-Fmax", "#1b4f72"),
     ]
-    w = 0.19
+    w = 0.20 if n_models <= 8 else 0.195
+    max_bar_val = 0.0
 
     for m_idx, (col, lbl, color) in enumerate(metrics):
         vals = val_all_df[col].to_numpy(dtype=float)
+        if len(vals):
+            max_bar_val = max(max_bar_val, float(np.nanmax(vals)))
         offset = (m_idx - 1.5) * w
         is_mean = col == "MEAN_IA_Fmax"
         bars = ax_left.bar(
@@ -597,6 +614,7 @@ def plot_model_progression_by_aspect(
             edgecolor="#111111" if is_mean else "#444444",
             linewidth=1.1 if is_mean else 0.6,
         )
+        lbl_fs = (6.8 if not is_mean else 7.3) if n_models > 8 else (7.3 if not is_mean else 7.8)
         for rect, v in zip(bars, vals):
             ax_left.text(
                 rect.get_x() + rect.get_width() / 2,
@@ -604,17 +622,17 @@ def plot_model_progression_by_aspect(
                 f"{v:.3f}",
                 ha="center",
                 va="bottom",
-                fontsize=7.3 if not is_mean else 7.8,
+                fontsize=lbl_fs,
                 fontweight="bold" if is_mean else "normal",
                 rotation=90,
             )
 
     ax_left.set_xticks(x)
-    ax_left.set_xticklabels(short_labels, fontsize=9.2)
-    ax_left.set_ylim(0.0, 0.68)
+    ax_left.set_xticklabels(short_labels, fontsize=8.5 if n_models > 8 else 9.2)
+    ax_left.set_ylim(0.0, max(0.68, max_bar_val + 0.135))
     ax_left.set_ylabel("IA-Weighted F_max", fontsize=10.5)
     ax_left.set_title("Model Progression by GO Aspect (All Val, 16,481 Proteins)", fontsize=11.8, fontweight="bold")
-    ax_left.legend(loc="upper left", ncol=2, frameon=True, fontsize=9)
+    ax_left.legend(loc="upper left", ncol=2, frameon=True, fontsize=8.8)
 
     if ax_right is not None and val_clean_df is not None:
         clean_lookup = val_clean_df.set_index("Model")["MEAN_IA_Fmax"].to_dict()
@@ -622,25 +640,28 @@ def plot_model_progression_by_aspect(
         clean_means = np.array([float(clean_lookup.get(m, np.nan)) for m in models], dtype=float)
 
         y = np.arange(len(models))
-        h = 0.36
+        h = 0.37
         b_all = ax_right.barh(y + h / 2, all_means, height=h, label="All Val (16,481)", color="#1b4f72", edgecolor="#0d2c40", linewidth=0.7)
         b_cln = ax_right.barh(y - h / 2, clean_means, height=h, label="Clean Val (16,115, 0 exact dup)", color="#48c9b0", edgecolor="#117864", linewidth=0.7)
 
+        val_fs = 7.8 if n_models > 8 else 8.3
+        txt_bbox = dict(facecolor="white", alpha=0.78, edgecolor="none", pad=0.5)
         for rect, v in zip(b_all, all_means):
-            ax_right.text(v + 0.004, rect.get_y() + rect.get_height() / 2, f"{v:.4f}", va="center", ha="left", fontsize=8.3, fontweight="bold", color="#1b4f72")
+            ax_right.text(v + 0.004, rect.get_y() + rect.get_height() / 2, f"{v:.4f}", va="center", ha="left", fontsize=val_fs, fontweight="bold", color="#1b4f72", bbox=txt_bbox, zorder=4)
         for rect, v in zip(b_cln, clean_means):
             if np.isfinite(v):
-                ax_right.text(v + 0.004, rect.get_y() + rect.get_height() / 2, f"{v:.4f}", va="center", ha="left", fontsize=8.3, color="#117864")
+                ax_right.text(v + 0.004, rect.get_y() + rect.get_height() / 2, f"{v:.4f}", va="center", ha="left", fontsize=val_fs, color="#117864", bbox=txt_bbox, zorder=4)
 
         if cafa_first_place is not None:
-            ax_right.axvline(cafa_first_place, color="#c0392b", linestyle="--", linewidth=1.3, label=f"CAFA 6 1st Place ({cafa_first_place:.4f})")
+            ax_right.axvline(cafa_first_place, color="#c0392b", linestyle="--", linewidth=1.3, zorder=2, label=f"CAFA 6 1st Place ({cafa_first_place:.4f})")
 
         ax_right.set_yticks(y)
-        ax_right.set_yticklabels([s.replace("\n", " ") for s in short_labels], fontsize=9.2)
-        ax_right.set_xlim(0.20, 0.585)
+        ax_right.set_yticklabels([s.replace("\n", " ") for s in short_labels], fontsize=8.6 if n_models > 8 else 9.2)
+        right_hi = max(0.585, float(np.nanmax(all_means)) + 0.075)
+        ax_right.set_xlim(0.20, right_hi)
         ax_right.set_xlabel("MEAN IA-Weighted F_max", fontsize=10.5)
         ax_right.set_title("Generalization Check: All Val vs. Clean Val", fontsize=11.8, fontweight="bold")
-        ax_right.legend(loc="lower right", frameon=True, fontsize=8.5)
+        ax_right.legend(loc="lower right", frameon=True, fontsize=8.3)
 
     plt.tight_layout()
     return fig
@@ -670,30 +691,40 @@ def plot_homology_bucket_comparison(
     palette = {
         "DIAMOND (Aspect-Tuned)": "#e67e22",
         "Residual MLP (5-Fold)": "#3498db",
+        "Phase-3 Adaptive Ensemble": "#5dade2",
+        "PLM Cosine k-NN": "#8e44ad",
+        "PLM Residual MLP": "#2980b9",
+        "PLM MultiModal Fusion": "#16a085",
+        "PLM-Only Ensemble": "#7d3c98",
         "Static Ensemble": "#9b59b6",
+        "Full Static Ensemble": "#9b59b6",
         "Adaptive Ensemble": "#1e8449",
+        "Full Adaptive Ensemble": "#1e8449",
     }
-    fallback_colors = ["#e67e22", "#3498db", "#1e8449", "#9b59b6", "#c0392b"]
+    fallback_colors = ["#e67e22", "#3498db", "#7d3c98", "#1e8449", "#c0392b"]
 
     fig, (ax_top, ax_bot) = plt.subplots(
         2,
         1,
-        figsize=(14.0, 7.2),
+        figsize=(14.8, 7.4),
         dpi=110,
         sharex=True,
-        gridspec_kw={"height_ratios": [3.1, 1.15], "hspace": 0.12},
+        gridspec_kw={"height_ratios": [3.2, 1.15], "hspace": 0.12},
     )
 
     x = np.arange(len(present_buckets))
     n_m = len(models_to_plot)
-    w = 0.78 / max(n_m, 1)
+    w = 0.80 / max(n_m, 1)
+    max_bar_v = 0.0
 
     for m_idx, model in enumerate(models_to_plot):
         sub = bucket_df[bucket_df["Model"] == model].set_index("Bucket")
         vals = [float(sub.loc[b, "MEAN_IA_Fmax"]) if b in sub.index else np.nan for b in present_buckets]
+        if any(np.isfinite(vals)):
+            max_bar_v = max(max_bar_v, float(np.nanmax(vals)))
         offset = (m_idx - (n_m - 1) / 2.0) * w
         color = palette.get(model, fallback_colors[m_idx % len(fallback_colors)])
-        is_ens = "Adaptive" in model
+        is_ens = m_idx == n_m - 1 and "Adaptive" in model
         bars = ax_top.bar(
             x + offset,
             vals,
@@ -707,37 +738,57 @@ def plot_homology_bucket_comparison(
             if np.isfinite(v):
                 ax_top.text(
                     rect.get_x() + rect.get_width() / 2,
-                    v + 0.007,
+                    v + 0.006,
                     f"{v:.4f}",
                     ha="center",
                     va="bottom",
-                    fontsize=8.3,
+                    fontsize=7.9 if n_m >= 4 else 8.3,
                     fontweight="bold" if is_ens else "normal",
                 )
 
-    # Annotate the critical no-hit gain if both DIAMOND and Adaptive Ensemble are plotted
-    if "no-hit" in present_buckets and "DIAMOND (Aspect-Tuned)" in models_to_plot and "Adaptive Ensemble" in models_to_plot:
+    # Annotate the critical no-hit gain for Full Adaptive Ensemble or Adaptive Ensemble
+    target_ens = "Full Adaptive Ensemble" if "Full Adaptive Ensemble" in models_to_plot else (
+        "Adaptive Ensemble" if "Adaptive Ensemble" in models_to_plot else None
+    )
+    if "no-hit" in present_buckets and target_ens is not None:
         nh_sub = bucket_df[bucket_df["Bucket"] == "no-hit"].set_index("Model")
-        d_val = float(nh_sub.loc["DIAMOND (Aspect-Tuned)", "MEAN_IA_Fmax"])
-        a_val = float(nh_sub.loc["Adaptive Ensemble", "MEAN_IA_Fmax"])
-        gain = a_val - d_val
-        ens_idx = models_to_plot.index("Adaptive Ensemble")
+        a_val = float(nh_sub.loc[target_ens, "MEAN_IA_Fmax"])
+        ens_idx = models_to_plot.index(target_ens)
         ens_x = 0 + (ens_idx - (n_m - 1) / 2.0) * w
-        ax_top.annotate(
-            f"No-hit gain: +{gain:.4f}\n({d_val:.4f} → {a_val:.4f})",
-            xy=(ens_x, a_val + 0.025),
-            xytext=(0.42, min(0.56, a_val + 0.115)),
-            fontsize=9.2,
-            fontweight="bold",
-            color="#145a32",
-            bbox=dict(boxstyle="round,pad=0.35", facecolor="#eafaf1", edgecolor="#1e8449", lw=1.0),
-            arrowprops=dict(arrowstyle="->", color="#1e8449", lw=1.3),
-        )
+        if "Phase-3 Adaptive Ensemble" in models_to_plot and "DIAMOND (Aspect-Tuned)" in models_to_plot:
+            p3_val = float(nh_sub.loc["Phase-3 Adaptive Ensemble", "MEAN_IA_Fmax"])
+            d_val = float(nh_sub.loc["DIAMOND (Aspect-Tuned)", "MEAN_IA_Fmax"])
+            ann_text = f"No-hit gain:\n+{a_val - p3_val:.4f} vs Phase-3\n+{a_val - d_val:.4f} vs DIAMOND"
+            txt_xy = (0.36, min(0.585, a_val + 0.072))
+        elif "DIAMOND (Aspect-Tuned)" in models_to_plot:
+            d_val = float(nh_sub.loc["DIAMOND (Aspect-Tuned)", "MEAN_IA_Fmax"])
+            ann_text = f"No-hit gain: +{a_val - d_val:.4f}\n({d_val:.4f} → {a_val:.4f})"
+            txt_xy = (0.42, min(0.56, a_val + 0.115))
+        else:
+            ann_text = None
+            txt_xy = (0.42, a_val + 0.08)
 
-    ax_top.set_ylim(0.24, 0.58)
+        if ann_text is not None:
+            ax_top.annotate(
+                ann_text,
+                xy=(ens_x, a_val + 0.022),
+                xytext=txt_xy,
+                fontsize=8.8,
+                fontweight="bold",
+                color="#145a32",
+                bbox=dict(boxstyle="round,pad=0.35", facecolor="#eafaf1", edgecolor="#1e8449", lw=1.0),
+                arrowprops=dict(arrowstyle="->", color="#1e8449", lw=1.3),
+            )
+
+    ax_top.set_ylim(0.24, max(0.58, max_bar_v + 0.105))
     ax_top.set_ylabel("MEAN IA-Weighted F_max", fontsize=10.5)
-    ax_top.set_title("Homology-Stratified Performance: DIAMOND (Tuned) vs. Residual MLP vs. Adaptive Ensemble", fontsize=12, fontweight="bold")
-    ax_top.legend(loc="upper left", frameon=True, fontsize=9.5, ncol=min(n_m, 4))
+    title_str = (
+        "Homology-Stratified Performance Across Sequence-Identity Regimes (All Val, 16,481)"
+        if target_ens == "Full Adaptive Ensemble"
+        else "Homology-Stratified Performance: DIAMOND (Tuned) vs. Residual MLP vs. Adaptive Ensemble"
+    )
+    ax_top.set_title(title_str, fontsize=12, fontweight="bold")
+    ax_top.legend(loc="upper left", frameon=True, fontsize=9.0, ncol=min(n_m, 4))
 
     # --- Bottom Panel: Bucket Protein Share (%) ---
     meta = (
@@ -792,10 +843,10 @@ def plot_threshold_fmax_curves(
         ("C", "C — Cellular Component (CCO, 400 terms)"),
         ("F", "F — Molecular Function (MFO, 400 terms)"),
     ]
-    colors = ["#7f8c8d", "#9b59b6", "#2980b9", "#e67e22", "#1e8449", "#c0392b"]
-    linestyles = [":", "-.", "--", "-", "-", "-"]
+    colors = ["#7f8c8d", "#2980b9", "#e67e22", "#9b59b6", "#16a085", "#1e8449"]
+    linestyles = [":", "-.", "--", "--", "-", "-"]
 
-    fig, axes = plt.subplots(1, 3, figsize=(17.5, 5.2), dpi=110, sharey=False)
+    fig, axes = plt.subplots(1, 3, figsize=(17.8, 5.4), dpi=110, sharey=False)
 
     for ax, (asp, title) in zip(axes, aspect_specs):
         idx = [i for i, t in enumerate(selected_terms) if term_to_aspect.get(t) == asp]
@@ -804,6 +855,7 @@ def plot_threshold_fmax_curves(
 
         best_overall_f = -1.0
         best_overall_t = 0.0
+        n_curves = len(model_prob_map)
 
         for m_idx, (model_name, probs) in enumerate(model_prob_map.items()):
             res = compute_fmax(sub_true, probs[:, idx], weights=w_ia, thresholds=thresholds)
@@ -812,10 +864,10 @@ def plot_threshold_fmax_curves(
             f_opt = float(res["fmax"])
             t_opt = float(res["best_threshold"])
 
-            is_best_model = "Adaptive" in model_name or m_idx == len(model_prob_map) - 1
-            col = colors[m_idx % len(colors)]
-            ls = linestyles[m_idx % len(linestyles)]
-            lw = 2.6 if is_best_model else 1.8
+            is_best_model = m_idx == n_curves - 1
+            col = "#1e8449" if is_best_model else colors[m_idx % (len(colors) - 1)]
+            ls = "-" if is_best_model else linestyles[m_idx % len(linestyles)]
+            lw = 2.7 if is_best_model else 1.75
 
             ax.plot(
                 t_arr,
@@ -830,7 +882,7 @@ def plot_threshold_fmax_curves(
                 [f_opt],
                 color=col,
                 edgecolor="white",
-                s=68 if is_best_model else 48,
+                s=72 if is_best_model else 46,
                 zorder=5,
                 linewidth=1.1,
             )
@@ -844,8 +896,8 @@ def plot_threshold_fmax_curves(
         ax.set_xlabel("Decision Threshold (t)", fontsize=10)
         ax.set_ylabel("IA-Weighted F1(t)", fontsize=10)
         ax.set_xlim(0.0, 0.96)
-        ax.set_ylim(0.0, min(0.66, best_overall_f + 0.085))
-        ax.legend(loc="upper right", frameon=True, fontsize=8.1)
+        ax.set_ylim(0.0, min(0.78, best_overall_f + 0.165))
+        ax.legend(loc="upper right", frameon=True, fontsize=7.9)
 
     fig.suptitle("Decision Threshold Sweeps (IA-Weighted F(t) vs. t) Across GO Sub-Ontologies", fontsize=12.8, fontweight="bold", y=1.02)
     plt.tight_layout()
